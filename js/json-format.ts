@@ -20,7 +20,8 @@ import { encodeBase64Parts, mapEntityMediaAsync, readMediaForExport } from './me
    This module holds the rules every reader and writer of the format shares
    (envelope constants, validation, where media-bearing records live) and the
    low-memory streaming writer. Used by operations.ts (export + import),
-   json-merge.ts and media-restore.ts.
+   json-merge.ts and media-restore.ts. The matching low-memory reader is
+   json-export-reader.ts.
 
    Only imports db.ts (constants) and media.ts, so it can be unit-tested
    without the DOM/app module graph.
@@ -135,8 +136,9 @@ export async function mapRowMediaRecords<T extends Record<string, any>>(
  * Stand-in strings for media entries while a record passes through JSON text.
  * The writer swaps each photo for a token, runs JSON.stringify on the now-small
  * record, then splits the text on the tokens and streams the photo's base64 in
- * at each one. Each token is a plain JSON string, so it survives JSON.stringify
- * unescaped.
+ * at each one. The reader (json-export-reader.ts) does the reverse: it writes a
+ * token in place of each photo string it skips, then recognises it with parse().
+ * Each token is a plain JSON string, so it survives JSON.stringify unescaped.
  */
 export interface MediaTokens {
   /** The placeholder string for media #n. */
@@ -146,6 +148,8 @@ export interface MediaTokens {
    * String.split(), which puts the captured n strings at the odd indexes.
    */
   pattern: RegExp,
+  /** The n of a value that is exactly one of these tokens, else null (the reader's reverse of token()). */
+  parse(value: unknown): number | null,
 }
 
 /**
@@ -156,11 +160,35 @@ export interface MediaTokens {
  * stringified form directly.
  */
 export function createMediaTokens(): MediaTokens {
-  const nonce = crypto.randomUUID().replace(/-/g, '');
+  const prefix = `@@bp-media-${crypto.randomUUID().replace(/-/g, '')}-`;
+  const exact = new RegExp(`^${prefix}(\\d+)@@$`);
   return {
-    token: n => `@@bp-media-${nonce}-${n}@@`,
-    pattern: new RegExp(`"@@bp-media-${nonce}-(\\d+)@@"`),
+    token: n => `${prefix}${n}@@`,
+    pattern: new RegExp(`"${prefix}(\\d+)@@"`),
+    parse: value => {
+      const match = typeof value === 'string' ? exact.exec(value) : null;
+      return match ? Number(match[1]) : null;
+    },
   };
+}
+
+/* ---- ERRORS ---- */
+
+/** Toast text for a file that isn't JSON at all (or was cut off). */
+export const NOT_JSON_MESSAGE = 'Invalid file: not valid JSON';
+/** Toast text for JSON that isn't a Blueprint export. */
+export const NOT_BLUEPRINT_MESSAGE = 'Invalid file: not a Blueprint JSON export';
+
+/**
+ * Thrown by readJsonExportFile() when the chosen file can't be used as an
+ * import. Its message is user-facing, so callers show it as-is. Any other error
+ * (e.g. the file can't be read) is a genuine failure and is reported as one.
+ */
+export class InvalidExportFileError extends Error {
+  constructor(message: typeof NOT_JSON_MESSAGE | typeof NOT_BLUEPRINT_MESSAGE) {
+    super(message);
+    this.name = 'InvalidExportFileError';
+  }
 }
 
 /* ---- STREAMING WRITER ---- */

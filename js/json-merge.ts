@@ -4,7 +4,8 @@ import type { EntityType } from './entity-config.js';
 import { getAll, getById, setSetting, upsert } from './db.js';
 import { ENTITY } from './entity-config.js';
 import { $, confirm, refreshAll, showToast, state } from './state.js';
-import { _deserializeEntityMedia, _serializeEntityMedia, uniqueCopyName } from './operations.js';
+import { _deserializeEntityMedia, uniqueCopyName } from './operations.js';
+import { mapEntityMedia, mediaFingerprint } from './media.js';
 import { renderPage } from './app.js';
 import { MERGE_REF_STORE_KEYS, mapRefsDeep } from './entity-refs.js';
 import { CHECKLIST_SETTING_ID } from './json-format.js';
@@ -19,7 +20,7 @@ import { errorMessage } from './utils.js';
 // Dependencies: entity-config.js (ENTITY), entity-refs.js (reference rules + traversal),
 //               json-format.js (CHECKLIST_SETTING_ID),
 //               state.js (state, confirm, showToast), db.js (getAll, upsert, setSetting),
-//               operations.js (uniqueCopyName, _serializeEntityMedia, _deserializeEntityMedia),
+//               operations.js (uniqueCopyName, _deserializeEntityMedia), media.js (photo fingerprints),
 //               app.js (refreshAll, renderPage)
 
 export const MERGE_STORE_ORDER: readonly EntityType[] = ['areas', 'panels', 'power', 'safety', 'networks', 'assets'];
@@ -68,12 +69,22 @@ export function _diffableFields(entity: Record<string, any>): Record<string, any
 }
 
 /**
- * Imported items carry media as base64 strings (the export format); serialize the
- * existing entity's media the same way before comparing so the two are apples-to-apples.
+ * True when an imported record matches an existing one in everything but id and
+ * timestamps. Photos are compared by mediaFingerprint() (`mimeType:size`) on both
+ * sides, so no photo is read or encoded. An imported photo is a lazy entry
+ * (or base64 string) and an existing one is a MediaRef; both report their size
+ * without loading bytes. The old approach base64-encoded every matched existing
+ * record's photos, which was slow and memory-heavy on large plants.
+ *
+ * Fails safe: a photo of unknown size never matches (see mediaFingerprint), so
+ * the user is shown a conflict rather than an update being skipped.
+ * Accepted edge case: a photo replaced by a different one of exactly the same
+ * byte size and type, with every other field equal, reads as "same". If that
+ * ever matters, the fix is a content hash in mediaFingerprint.
  */
-export async function _isSameAsExisting(importedItem: Record<string, any>, existing: DbRecord): Promise<boolean> {
-  const serializedExisting = await _serializeEntityMedia(existing);
-  return JSON.stringify(_diffableFields(importedItem)) === JSON.stringify(_diffableFields(serializedExisting));
+export function _isSameAsExisting(importedItem: Record<string, any>, existing: DbRecord): boolean {
+  const comparable = (record: Record<string, any>) => JSON.stringify(_diffableFields(mapEntityMedia(record, mediaFingerprint)));
+  return comparable(importedItem) === comparable(existing);
 }
 
 /**
@@ -98,7 +109,7 @@ export async function detectJsonMergePlan(payload: MergePayload): Promise<MergeP
         resolved.push({ importedItem, existing: null, status: 'new' });
         continue;
       }
-      const same = await _isSameAsExisting(importedItem, existing);
+      const same = _isSameAsExisting(importedItem, existing);
       if (same) {
         resolved.push({ importedItem, existing, status: 'same' });
       } else {

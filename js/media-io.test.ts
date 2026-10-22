@@ -60,12 +60,14 @@ vi.mock('./db.js', async importOriginal => {
 });
 
 const media = await import('./media.js');
-const { _serializeEntityMedia, _deserializeEntityMedia } = await import('./operations.js');
+const { _deserializeEntityMedia } = await import('./operations.js');
 const { estimateMediaBytes, getDefaultHeaders, getExportHeaders, _exportMedia } = await import('./export.js');
 const { mergeUpsert } = await import('./import.js');
 const { migrateInlineMedia, collectOrphanMedia, findOrphanMediaIds, ORPHAN_GRACE_MS } = await import('./media-migration.js');
 const { planMediaRestore } = await import('./media-restore.js');
 const { buildJsonExportBlob, forEachMediaRecord, isJsonExportPayload } = await import('./json-format.js');
+const { readJsonExportFile } = await import('./json-export-reader.js');
+const { _isSameAsExisting } = await import('./json-merge.js');
 
 const jpeg = (text: string) => new Blob([text], { type: 'image/jpeg' });
 const stored = (text: string, mimeType = 'image/jpeg') =>
@@ -98,14 +100,15 @@ describe('JSON export → import round trip', () => {
     const v = await stored('video-1', 'video/mp4');
     const record = { id: 'r1', name: 'Pump', images: media.toMediaRefs([a, v]), namedPhotos: { Nameplate: media.toMediaRefs([b]) } };
 
-    const stats = { missing: 0 };
-    const exported = await _serializeEntityMedia(record, stats);
-    expect(stats.missing).toBe(0);
+    // Export with the streaming writer, then read back with the low-memory reader.
+    const { blob, missing } = await buildJsonExportBlob({ assets: [record] });
+    expect(missing).toBe(0);
     // Same file format as before the media store: base64 data URLs.
-    expect(exported.images.every((x: unknown) => typeof x === 'string' && x.startsWith('data:'))).toBe(true);
+    expect(JSON.parse(await blob.text()).data.assets[0].images.every((x: unknown) => typeof x === 'string' && x.startsWith('data:'))).toBe(true);
+    const payload = await readJsonExportFile(blob);
 
     stores.clear(); // import into an empty database (Replace All)
-    const imported = await _deserializeEntityMedia(JSON.parse(JSON.stringify(exported)));
+    const imported = await _deserializeEntityMedia(payload.data.assets[0]);
     const { images, slots } = await media.loadEntityMedia(imported);
     expect(await Promise.all(images.map(i => i.blob!.text()))).toEqual(['gallery-1', 'video-1']);
     expect(images.map(i => i.mimeType)).toEqual(['image/jpeg', 'video/mp4']);
@@ -117,10 +120,9 @@ describe('JSON export → import round trip', () => {
 
   it('leaves out unavailable photos and counts them', async () => {
     const record = { id: 'r1', images: [{ mediaId: 'gone', mimeType: 'image/jpeg', damaged: true }] };
-    const stats = { missing: 0 };
-    const exported = await _serializeEntityMedia(record, stats);
-    expect(exported.images).toEqual([]);
-    expect(stats.missing).toBe(1);
+    const { blob, missing } = await buildJsonExportBlob({ assets: [record] });
+    expect(JSON.parse(await blob.text()).data.assets[0].images).toEqual([]);
+    expect(missing).toBe(1);
   });
 
   it('imports a JSON export made before the media store (inline base64)', async () => {
@@ -174,7 +176,7 @@ describe('streaming JSON export writer', () => {
     const n = await stored('nameplate-1');
     const c = await stored('checklist-1');
     return {
-      areas: [{ id: 'A1', name: 'Area "1" \ é' }], // quotes, backslash and non-ASCII survive the token splice
+      areas: [{ id: 'A1', name: 'Area "1" \\ é' }], // quotes, a backslash and non-ASCII survive the token splice
       panels: [],
       assets: [
         { id: 'r1', name: 'Pump', images: media.toMediaRefs([a, v]), namedPhotos: { Nameplate: media.toMediaRefs([n]) } },
@@ -193,13 +195,18 @@ describe('streaming JSON export writer', () => {
     const { blob, missing } = await buildJsonExportBlob(data, {}, () => photos++);
     const payload = JSON.parse(await blob.text());
 
-    // What the previous exporter built: every record through _serializeEntityMedia, checklist items too.
+    // What the previous in-memory exporter built: each photo as its FileReader data
+    // URL, unavailable photos left out, checklist item photos included.
+    const url = (text: string, type = 'image/jpeg') => media.blobToDataUrl(new Blob([text], { type }));
     const expected = {
       areas: data.areas,
       panels: [],
-      assets: [await _serializeEntityMedia(data.assets[0]), await _serializeEntityMedia(data.assets[1])],
+      assets: [
+        { ...data.assets[0], images: [await url('gallery-1'), await url('video-1', 'video/mp4')], namedPhotos: { Nameplate: [await url('nameplate-1')] } },
+        { ...data.assets[1], images: [] },
+      ],
       settings: [
-        { id: 'checklistItems', value: [await _serializeEntityMedia(data.settings[0].value[0] as any)] },
+        { id: 'checklistItems', value: [{ ...(data.settings[0].value as any[])[0], images: [await url('checklist-1')] }] },
         data.settings[1],
       ],
     };
@@ -212,9 +219,9 @@ describe('streaming JSON export writer', () => {
     expect(photos).toBe(5); // 4 written + 1 unavailable: every entry reports progress
   });
 
-  it('round-trips through the Replace All import path into a fresh database', async () => {
+  it('round-trips through the low-memory reader and Replace All import path into a fresh database', async () => {
     const { blob } = await buildJsonExportBlob(await fixture());
-    const payload = JSON.parse(await blob.text());
+    const payload = await readJsonExportFile(blob, { chunkBytes: 7 }); // tiny chunks: every boundary case
     stores.clear();
     const imported = await _deserializeEntityMedia(payload.data.assets[0]);
     const { images, slots } = await media.loadEntityMedia(imported);
@@ -241,6 +248,88 @@ describe('streaming JSON export writer', () => {
     expect(isJsonExportPayload({ appName: 'other', version: 1, data: {} })).toBe(false);
     expect(isJsonExportPayload({ appName: 'blueprint', data: {} })).toBe(false);
     expect(isJsonExportPayload({ appName: 'blueprint', version: 1, data: null })).toBe(false);
+  });
+});
+
+describe('lazy photos from the low-memory JSON reader', () => {
+  /** A lazy entry exactly as json-export-reader.ts builds one: base64 TEXT in a Blob. */
+  const lazy = (text: string, mimeType = 'image/jpeg') =>
+    ({ blob: new Blob([btoa(text)]), mimeType, size: text.length, base64: true as const });
+  const bytesOf = (n: number) => String.fromCharCode(...Array.from({ length: n }, (_, i) => (i * 41 + 5) % 256));
+
+  it('decodeBase64Blob matches base64ToBlob across slice boundaries and rejects bad slice sizes', async () => {
+    for (let size = 0; size <= 13; size++) {
+      const text = bytesOf(size);
+      const decoded = await media.decodeBase64Blob(new Blob([btoa(text)]), 'image/png', 4); // 4 chars = 3 bytes per slice
+      expect(decoded.type).toBe('image/png');
+      expect(new Uint8Array(await decoded.arrayBuffer()), `size ${size}`)
+        .toEqual(new Uint8Array(await media.base64ToBlob(`data:image/png;base64,${btoa(text)}`).blob.arrayBuffer()));
+    }
+    await expect(media.decodeBase64Blob(new Blob(['AAAA']), 'image/png', 6)).rejects.toThrow(/multiple of 4/);
+  });
+
+  it('base64 size helpers give exact decoded sizes', () => {
+    for (let size = 0; size <= 7; size++) {
+      const b64 = btoa(bytesOf(size));
+      expect(media.base64DecodedSize(b64.length, media.base64Padding(b64))).toBe(size);
+      expect(media.dataUrlDecodedSize(`data:image/png;base64,${b64}`)).toBe(size);
+    }
+  });
+
+  it('inlineEntryToBlob is the one decoder for strings, embedded Blobs and lazy entries', async () => {
+    const fromString = await media.inlineEntryToBlob(`data:image/png;base64,${btoa('png')}`);
+    expect([fromString.mimeType, await fromString.blob.text()]).toEqual(['image/png', 'png']);
+    const embedded = jpeg('emb');
+    expect((await media.inlineEntryToBlob({ blob: embedded })).blob).toBe(embedded);          // as-is by default
+    const detached = await media.inlineEntryToBlob({ blob: embedded }, true);
+    expect(detached.blob).not.toBe(embedded);                                                 // fresh copy for storing
+    expect(await detached.blob.text()).toBe('emb');
+    const fromLazy = await media.inlineEntryToBlob(lazy('lazy-bytes', 'video/mp4'));
+    expect([fromLazy.mimeType, await fromLazy.blob.text()]).toEqual(['video/mp4', 'lazy-bytes']);
+  });
+
+  it('readMediaForExport decodes lazy entries instead of passing base64 text off as photo bytes', async () => {
+    const [item] = await media.readMediaForExport([lazy('real-bytes')]);
+    expect(await item.blob!.text()).toBe('real-bytes');
+    expect(item.size).toBe(10);
+  });
+
+  it('importInlineMedia stores a lazy photo, and an unreadable one becomes a damaged ref', async () => {
+    const ok = await media.importInlineMedia(lazy('stored-bytes'));
+    const [row] = await media.loadMedia([media.toMediaRef(ok)]);
+    expect(await row.blob!.text()).toBe('stored-bytes');
+    const bad = await media.importInlineMedia({ blob: new Blob(['@@not base64@@']), mimeType: 'image/jpeg', base64: true });
+    expect(bad.damaged).toBe(true);
+  });
+
+  it('estimateMediaBytes counts lazy entries at their decoded size, not their base64 length', () => {
+    expect(estimateMediaBytes([{ images: [lazy('123456789')] }])).toBe(9);
+  });
+
+  it('mediaFingerprint compares by type and size, drops damaged entries, and fails safe on unknown sizes', () => {
+    const ref = { mediaId: 'm', mimeType: 'image/jpeg', size: 9 };
+    expect(media.mediaFingerprint(ref)).toBe('image/jpeg:9');
+    expect(media.mediaFingerprint(lazy('123456789'))).toBe('image/jpeg:9');
+    expect(media.mediaFingerprint(`data:image/jpeg;base64,${btoa('123456789')}`)).toBe('image/jpeg:9');
+    expect(media.mediaFingerprint({ ...ref, damaged: true })).toBeNull();
+    expect(media.mediaFingerprint('not media')).toBeNull();
+    const unknown = { mediaId: 'm', mimeType: 'image/jpeg' };
+    expect(media.mediaFingerprint(unknown)).not.toBe(media.mediaFingerprint(unknown)); // never matches, even itself
+  });
+
+  it('merge treats a lazy photo of the same type and size as the existing photo', async () => {
+    const existing = { id: 'e', name: 'Pump', images: [{ mediaId: 'm', mimeType: 'image/jpeg', size: 9 }] };
+    expect(_isSameAsExisting({ id: 'i', name: 'Pump', images: [lazy('123456789')] }, existing)).toBe(true);
+    expect(_isSameAsExisting({ id: 'i', name: 'Pump', images: [lazy('12345678')] }, existing)).toBe(false);
+    expect(_isSameAsExisting({ id: 'i', name: 'Pump 2', images: [lazy('123456789')] }, existing)).toBe(false);
+    // Existing photo of unknown size: reported as different (a conflict), never silently "same".
+    expect(_isSameAsExisting({ id: 'i', name: 'Pump', images: [lazy('123456789')] }, { ...existing, images: [{ mediaId: 'm', mimeType: 'image/jpeg' }] })).toBe(false);
+  });
+
+  it('planMediaRestore uses lazy backup photos, so only the photos actually restored get decoded', () => {
+    const backupPhoto = lazy('backup');
+    const steps = planMediaRestore({ images: [true], slots: {} }, { images: [backupPhoto] });
+    expect(steps).toEqual([{ slot: null, index: 0, source: backupPhoto }]);
   });
 });
 

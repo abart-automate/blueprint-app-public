@@ -1,12 +1,12 @@
 import type { DbRecord } from './db.js';
-import type { MediaFields, MediaRef, StoredMediaEntry } from './media.js';
+import type { InlineMediaItem, MediaFields, MediaRef, StoredMediaEntry } from './media.js';
 
 import { ENTITY_STORES, getAll, getSetting, setSetting, upsert } from './db.js';
 import { classifyMediaEntry, entityMediaLists, importInlineMedia, loadEntityMedia, readMediaForExport, toMediaRef } from './media.js';
 import { refreshAll, showToast } from './state.js';
-import { hideExportProgress, showExportProgress, updateProgress } from './export.js';
+import { hideExportProgress, openJsonExportFile, showExportProgress, updateProgress } from './export.js';
 import { renderPage } from './app.js';
-import { CHECKLIST_SETTING_ID, isJsonExportPayload } from './json-format.js';
+import { CHECKLIST_SETTING_ID } from './json-format.js';
 import { errorMessage } from './utils.js';
 /* ============================================================
    RESTORE PHOTOS FROM BACKUP
@@ -22,7 +22,8 @@ export interface RestoreStep {
   /** Named-photo slot, or null for the "Other Media" gallery. */
   slot: string | null,
   index: number,
-  source: string,
+  /** The backup's photo: a base64 data URL, or a lazy entry from json-export-reader.ts. */
+  source: string | InlineMediaItem,
 }
 
 /** Which positions of a record's media are currently unavailable. */
@@ -33,8 +34,9 @@ export interface MissingMap {
 
 /**
  * Pure: pairs each unavailable local photo with the backup's photo at the same
- * slot/gallery position, when the backup has one (a base64 data URL — the JSON
- * export format). Positions the backup can't fill are simply not returned.
+ * slot/gallery position, when the backup has one. A backup photo is a base64 data
+ * URL, or (as read by json-export-reader.ts) a lazy entry that is decoded only if
+ * it's actually used. Positions the backup can't fill are simply not returned.
  */
 export function planMediaRestore(missing: MissingMap, backup: MediaFields): RestoreStep[] {
   const { images, slots } = entityMediaLists(backup);
@@ -43,8 +45,9 @@ export function planMediaRestore(missing: MissingMap, backup: MediaFields): Rest
   const pick = (slot: string | null, flags: boolean[], source: StoredMediaEntry[] | undefined) => {
     flags.forEach((isMissing, index) => {
       const entry = source?.[index];
-      if (isMissing && typeof entry === 'string' && classifyMediaEntry(entry) === 'base64') {
-        steps.push({ slot, index, source: entry });
+      const kind = classifyMediaEntry(entry);
+      if (isMissing && (kind === 'base64' || kind === 'inline')) {
+        steps.push({ slot, index, source: entry as string | InlineMediaItem });
       }
     });
   };
@@ -111,19 +114,10 @@ export async function restorePhotosFromBackup(): Promise<void> {
   const file = await pickJsonFile();
   if (!file) return;
 
-  let payload: any;
   try {
-    payload = JSON.parse(await file.text());
-  } catch {
-    showToast('Invalid file: not valid JSON', 'error');
-    return;
-  }
-  if (!isJsonExportPayload(payload)) {
-    showToast('Invalid file: not a Blueprint JSON export', 'error');
-    return;
-  }
-
-  try {
+    // Photos stay in the file as lazy entries; only the ones that fill a gap get decoded.
+    const payload = await openJsonExportFile(file, 'Restoring Photos');
+    if (!payload) return; // not a usable export; the reason has been shown
     showExportProgress('Checking photos...', 'Restoring Photos');
 
     // Collect work: entity records first, then checklist items.

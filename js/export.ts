@@ -1,16 +1,19 @@
 import type { DbRecord } from './db.js';
 import type { EntityType, EnumFieldDef, FieldDef } from './entity-config.js';
 import type { ChecklistItem } from './utils.js';
-import type { MediaFields, MediaItem } from './media.js';
+import type { InlineMediaItem, MediaFields, MediaItem } from './media.js';
+import type { JsonExportPayload } from './json-format.js';
 
 import { getAll, getSetting } from './db.js';
 import { ASSIGN_STORE_MAP, ENTITY } from './entity-config.js';
 import { confirm, showToast } from './state.js';
 import { calcChecklistAutoItems, errorMessage, getEffectiveFields } from './utils.js';
-import { collectEntityMedia, isMediaRef, loadEntityMedia, mediaFileNames, readMediaForExport, sanitizeFilename } from './media.js';
+import { collectEntityMedia, dataUrlDecodedSize, isMediaRef, loadEntityMedia, mediaFileNames, readMediaForExport, sanitizeFilename } from './media.js';
 import { getRunningBuild } from './app.js';
 import { saveBlob, saveMediaFilesToDevice, shouldShareFiles } from './device-save.js';
 import { REF_FIELD_MAP } from './entity-refs.js';
+import { InvalidExportFileError } from './json-format.js';
+import { readJsonExportFile } from './json-export-reader.js';
 
 // REF_FIELD_MAP moved to entity-refs.ts (the single definition of entity
 // references); re-exported here because import.ts reads it from this module.
@@ -776,13 +779,15 @@ export function formatBytes(bytes: number): string {
 /**
  * Approximate bytes of media (original files only) across the given records,
  * without loading any media: refs carry their `size`. Pre-v4 inline entries are
- * sized from the Blob, and base64 strings decode to ~3/4 of their length.
+ * sized from the Blob, lazy JSON-import entries from their recorded `size`, and
+ * base64 strings from their length (dataUrlDecodedSize).
  */
 export function estimateMediaBytes(records: MediaFields[]): number {
   return records.reduce((sum, rec) => sum + collectEntityMedia(rec).reduce((s: number, entry) => {
-    if (typeof entry === 'string') return s + entry.length * 0.75;
+    if (typeof entry === 'string') return s + dataUrlDecodedSize(entry);
     if (isMediaRef(entry)) return s + (entry.damaged ? 0 : entry.size ?? 0);
-    return s + (entry.blob?.size ?? 0);
+    // A lazy import entry's blob is base64 text, so prefer its recorded decoded size.
+    return s + ((entry as InlineMediaItem).size ?? entry.blob?.size ?? 0);
   }, 0), 0);
 }
 
@@ -997,6 +1002,38 @@ export function updateProgress(current: number, total: number, message: string |
 
   if (message && text) {
     text.textContent = message;
+  }
+}
+
+/**
+ * Opens a chosen JSON export for "Import" or "Restore Photos from Backup":
+ * reads it with readJsonExportFile() (photos stay in the file, so large exports
+ * don't exhaust a phone's memory) behind a "Reading file…" progress bar.
+ * Both callers use this, so the invalid-file handling exists in one place.
+ *
+ * Side effects: shows the progress modal while reading and always closes it;
+ * toasts the reason when the file isn't usable.
+ *
+ * @param file - The file the user picked.
+ * @param title - Progress modal heading, e.g. "Importing Data".
+ * @returns The payload, or null if the file isn't valid JSON or isn't a Blueprint
+ *   export (already reported to the user). Other errors propagate to the caller.
+ */
+export async function openJsonExportFile(file: Blob, title: string): Promise<JsonExportPayload | null> {
+  const toMB = (bytes: number) => Math.round(bytes / (1024 * 1024) * 10) / 10; // one decimal, e.g. "12.5 / 310 MB"
+  showExportProgress('Reading file...', title);
+  try {
+    return await readJsonExportFile(file, {
+      onProgress: (done, total) => updateProgress(toMB(done), toMB(total), 'Reading file...', 'MB'),
+    });
+  } catch (err) {
+    if (err instanceof InvalidExportFileError) {
+      showToast(err.message, 'error');
+      return null;
+    }
+    throw err;
+  } finally {
+    hideExportProgress();
   }
 }
 

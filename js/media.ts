@@ -75,12 +75,26 @@ export interface MediaRow {
 }
 
 /**
- * Pre-v4 inline shapes, accepted only by the migration, the self-healing path in
- * loadMedia(), and the JSON import decoder:
- *   - InlineMediaItem: a Blob embedded directly in the record.
+ * Shapes that carry the bytes themselves rather than a pointer, accepted only by
+ * the migration, the self-healing path in loadMedia(), and the JSON import decoder:
+ *   - InlineMediaItem: a Blob embedded directly in the record (pre-v4), or a
+ *     *lazy* photo from a JSON export file being imported (`base64: true`):
+ *     `blob` is then a slice of the user's file holding base64 TEXT, decoded
+ *     only when the photo is stored (see json-export-reader.ts). Every reader
+ *     of inline entries goes through inlineEntryToBlob(), which handles both.
  *   - a base64 data-URL string (oldest format; also the JSON export format).
  */
-export type InlineMediaItem = { blob: Blob, mimeType?: string, width?: number, height?: number, thumb?: Blob };
+export type InlineMediaItem = {
+  blob: Blob,
+  mimeType?: string,
+  width?: number,
+  height?: number,
+  thumb?: Blob,
+  /** `blob` holds base64 text, not the bytes; decode with inlineEntryToBlob(). */
+  base64?: true,
+  /** Exact decoded size in bytes, when known without decoding (lazy entries). */
+  size?: number,
+};
 export type StoredMediaEntry = MediaRef | MediaItem | InlineMediaItem | string;
 export type StoredMediaValue = StoredMediaEntry | StoredMediaEntry[] | undefined | null;
 
@@ -568,12 +582,10 @@ export async function importInlineMedia(entry: InlineMediaItem | string): Promis
   let blob: Blob;
   let mimeType: string;
   try {
-    if (typeof entry === 'string') {
-      ({ blob, mimeType } = base64ToBlob(entry));
-    } else {
-      mimeType = entry.mimeType || entry.blob.type || 'image/jpeg';
-      blob = new Blob([await entry.blob.arrayBuffer()], { type: mimeType });
-    }
+    // detach: the new row must own its bytes (see inlineEntryToBlob). Decode or
+    // read failures, e.g. an import file changed on disk mid-import, land in
+    // the catch and become a damaged item rather than aborting the caller.
+    ({ blob, mimeType } = await inlineEntryToBlob(entry, true));
   } catch {
     return damagedItem(typeof entry === 'string' ? 'image/jpeg' : entry.mimeType || 'image/jpeg');
   }
@@ -617,17 +629,18 @@ export async function loadMedia(value: StoredMediaValue): Promise<MediaItem[]> {
 export async function readMediaForExport(value: StoredMediaValue): Promise<MediaItem[]> {
   const entries = asArray(value).filter(e => classifyMediaEntry(e) !== 'invalid');
   const rows = await readMediaRows(entries.filter(isMediaRef).map(r => r.mediaId));
-  return entries.map(entry => {
-    if (isMediaRef(entry)) return itemFromRow(entry, rows.get(entry.mediaId));
+  // Sequential: a lazy import entry decodes a whole photo, so never several at once.
+  const out: MediaItem[] = [];
+  for (const entry of entries) {
+    if (isMediaRef(entry)) { out.push(itemFromRow(entry, rows.get(entry.mediaId))); continue; }
     try {
-      const { blob, mimeType } = typeof entry === 'string'
-        ? base64ToBlob(entry)
-        : { blob: (entry as InlineMediaItem).blob, mimeType: (entry as InlineMediaItem).mimeType || (entry as InlineMediaItem).blob.type };
-      return { mediaId: '', mimeType, blob, size: blob.size, missing: !blob.size };
+      const { blob, mimeType } = await inlineEntryToBlob(entry as InlineMediaItem | string);
+      out.push({ mediaId: '', mimeType, blob, size: blob.size, missing: !blob.size });
     } catch {
-      return { mediaId: '', mimeType: 'image/jpeg', missing: true };
+      out.push({ mediaId: '', mimeType: 'image/jpeg', missing: true });
     }
-  });
+  }
+  return out;
 }
 
 /** loadMedia() for a whole record, keeping the gallery / slot structure. */
@@ -717,6 +730,54 @@ export function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
+/**
+ * Slice size for decodeBase64Blob(). It must be a multiple of 4: every 4 base64
+ * characters decode to exactly 3 bytes, so each slice decodes on its own and
+ * only the last one can carry '=' padding. 4 Mi chars in become 3 MiB out.
+ */
+export const DECODE_SLICE_CHARS = 4 * 1024 * 1024;
+
+/**
+ * Decodes base64 text held in a Blob (no `data:` header) into a Blob of bytes,
+ * one slice at a time. Used for lazy photos from an imported JSON file, whose
+ * base64 is a slice of the user's file and is never loaded as one string.
+ *
+ * Memory contract: one slice of text (~`sliceChars` bytes) plus the decoded
+ * photo itself, regardless of how large the import file is.
+ *
+ * @param b64 - Base64 text. It is ASCII, so byte offsets equal character offsets.
+ * @param mimeType - Type for the returned Blob.
+ * @param sliceChars - Characters per step; must be a multiple of 4 (see DECODE_SLICE_CHARS).
+ * @throws If the text is not valid base64 (from atob).
+ */
+export async function decodeBase64Blob(b64: Blob, mimeType: string, sliceChars: number = DECODE_SLICE_CHARS): Promise<Blob> {
+  if (sliceChars <= 0 || sliceChars % 4 !== 0) throw new Error('decodeBase64Blob: sliceChars must be a positive multiple of 4');
+  const parts: Uint8Array<ArrayBuffer>[] = [];
+  for (let offset = 0; offset < b64.size; offset += sliceChars) {
+    parts.push(base64ToBytes(await b64.slice(offset, offset + sliceChars).text()));
+  }
+  return new Blob(parts, { type: mimeType });
+}
+
+/** How many '=' padding characters end a base64 string (0–2), given at least its last two characters. */
+export function base64Padding(tail: string): number {
+  return tail.endsWith('==') ? 2 : tail.endsWith('=') ? 1 : 0;
+}
+
+/**
+ * Exact decoded byte count of base64 text, from its length alone (4 chars → 3
+ * bytes, minus one byte per '=' pad). Lets the importer know a photo's size
+ * without decoding it.
+ */
+export function base64DecodedSize(b64Length: number, padding: number): number {
+  return Math.floor(b64Length * 3 / 4) - padding;
+}
+
+/** Decoded byte count of a `data:…;base64,…` URL's payload. */
+export function dataUrlDecodedSize(dataUrl: string): number {
+  return base64DecodedSize(dataUrl.length - dataUrl.indexOf(',') - 1, base64Padding(dataUrl));
+}
+
 /* ---- LEGACY CONVERSION ---- */
 
 /** Decodes a base64 data URL into a Blob (MIME type taken from the header). */
@@ -724,6 +785,59 @@ export function base64ToBlob(dataUrl: string): { blob: Blob, mimeType: string } 
   const [header, b64] = dataUrl.split(',');
   const mimeType = (header.match(/:(.*?);/) || [])[1] || 'image/jpeg';
   return { blob: new Blob([base64ToBytes(b64)], { type: mimeType }), mimeType };
+}
+
+/**
+ * The bytes and MIME type of any entry that carries its own data rather than a
+ * MediaRef: a base64 data-URL string, an embedded Blob, or a lazy
+ * base64-in-a-Blob entry from a JSON import. This is the one place that turns
+ * those shapes into bytes, so a lazy entry can never be mistaken for image bytes
+ * by any reader (import, export, migration, backup restore).
+ *
+ * @param entry - A non-ref media entry.
+ * @param detach - Copy an embedded Blob into fresh memory instead of returning it
+ *   as-is. Used when storing it as a new `media` row: an embedded Blob read from
+ *   an IndexedDB record is backed by that record's file, which iOS deletes when
+ *   the record is rewritten (see the module header).
+ * @throws If base64 data is malformed or the source file can no longer be read.
+ */
+export async function inlineEntryToBlob(entry: InlineMediaItem | string, detach = false): Promise<{ blob: Blob, mimeType: string }> {
+  if (typeof entry === 'string') return base64ToBlob(entry);
+  const mimeType = entry.mimeType || entry.blob.type || 'image/jpeg';
+  if (entry.base64) return { blob: await decodeBase64Blob(entry.blob, mimeType), mimeType };
+  return { blob: detach ? new Blob([await entry.blob.arrayBuffer()], { type: mimeType }) : entry.blob, mimeType };
+}
+
+/**
+ * A comparable summary of one media entry, `"<mimeType>:<bytes>"`, so the JSON
+ * merge importer can tell whether an imported record's photos match an existing
+ * record's without reading or encoding any photo bytes.
+ *
+ * Fails safe: an entry whose size can't be known gets a value that matches
+ * nothing, so the records are reported as different and the user decides
+ * (a conflict), rather than an update being silently skipped as "same".
+ * Damaged and invalid entries return null, which mapEntityMedia() drops, the
+ * same way the old base64 comparison left unavailable photos out.
+ */
+export function mediaFingerprint(entry: StoredMediaEntry): string | null {
+  const unknownSize = () => `?${crypto.randomUUID()}`;
+  switch (classifyMediaEntry(entry)) {
+    case 'invalid': return null;
+    case 'ref': {
+      const ref = entry as MediaRef;
+      if (ref.damaged) return null;
+      return ref.size != null ? `${ref.mimeType}:${ref.size}` : unknownSize();
+    }
+    case 'base64': {
+      const dataUrl = entry as string;
+      return `${(dataUrl.match(/^data:(.*?);/) || [])[1] || 'image/jpeg'}:${dataUrlDecodedSize(dataUrl)}`;
+    }
+    case 'inline': {
+      const item = entry as InlineMediaItem;
+      const size = item.base64 ? item.size : item.blob.size;
+      return size != null ? `${item.mimeType || item.blob.type || 'image/jpeg'}:${size}` : unknownSize();
+    }
+  }
 }
 
 /* ---- OBJECT URL LIFECYCLE ---- */

@@ -8,12 +8,12 @@ import { ENTITY_STORES, clearStore, getAll, getById, getSetting, remove, setSett
 import { ASSET_CLASS_NETWORK_PORTS, CARD_TYPE_IO_TYPES, CARD_TYPE_NET_TYPES, CARD_TYPE_TERMINAL_TYPES, ENTITY, FORM_TYPE, PLC_CARD_TYPE_FIELDS } from './entity-config.js';
 import { $, confirm, confirmThreeWay, promptInput, refreshAll, showToast, state } from './state.js';
 import { assertNever, errorMessage, esc, getEffectiveFields, isSwitchAsset, itemTables, renumberSlots } from './utils.js';
-import { blobToDataUrl, classifyMediaEntry, collectEntityMedia, countInlineEntries, importInlineMedia, isMediaRef, mapEntityMediaAsync, readMediaForExport, revokeAllMediaUrls, sanitizeFilename, toMediaRef, toMediaRefs } from './media.js';
+import { classifyMediaEntry, collectEntityMedia, countInlineEntries, importInlineMedia, isMediaRef, mapEntityMediaAsync, revokeAllMediaUrls, sanitizeFilename, toMediaRef, toMediaRefs } from './media.js';
 import { renderDetail } from './renderers/detail.js';
 import { savePartsLibForm } from './parts-library.js';
 import { closeDetail, closeSheet, openDetail, renderPage } from './app.js';
-import { confirmLargeExport, deliverExport, estimateMediaBytes, exportExcel, exportToZip, formatBytes, hideExportProgress, showExportProgress, updateProgress } from './export.js';
-import { buildJsonExportBlob, forEachMediaRecord, isJsonExportPayload, mapRowMediaRecords } from './json-format.js';
+import { confirmLargeExport, deliverExport, estimateMediaBytes, exportExcel, exportToZip, formatBytes, hideExportProgress, openJsonExportFile, showExportProgress, updateProgress } from './export.js';
+import { buildJsonExportBlob, forEachMediaRecord, mapRowMediaRecords } from './json-format.js';
 import { collectExportScope, createExportScopeCollector } from './export-scope.js';
 import { processXlsxImport } from './import.js';
 import { mergeJsonImport } from './json-merge.js';
@@ -669,32 +669,11 @@ export async function showExportOptions(): Promise<void> {
    ============================================================ */
 
 /**
- * JSON-export form of ONE record, held in memory: every media entry becomes a
- * base64 data URL of its original bytes (loaded from the `media` store).
- * Thumbnails and dimensions are not exported; they're regenerated on import.
- * Entries whose bytes are unavailable are left out and counted in
- * `stats.missing` when a stats object is passed.
- *
- * Not used to write export files. The streaming writer
- * (json-format.ts buildJsonExportBlob) produces the same format without
- * holding a whole plant's photos as strings. It remains for per-record work:
- * the merge importer compares an existing record against an imported one in
- * this form (json-merge.ts _isSameAsExisting).
- */
-export async function _serializeEntityMedia(entity: Record<string, any>, stats?: { missing: number }): Promise<Record<string, any>> {
-  return mapEntityMediaAsync(entity, async (entry: StoredMediaEntry) => {
-    const [item] = await readMediaForExport(entry);
-    if (!item?.blob || item.missing) {
-      if (stats) stats.missing++;
-      return null;
-    }
-    return blobToDataUrl(item.blob);
-  });
-}
-
-/**
- * Inverse of _serializeEntityMedia(): each base64 data URL is stored as a new
- * `media` row (with a regenerated thumbnail) and replaced by its MediaRef.
+ * Stores an imported record's photos and returns the record pointing at them.
+ * Each embedded photo is stored as a new `media` row (with a regenerated
+ * thumbnail) and replaced by its MediaRef. Embedded photos are base64 data URLs,
+ * or lazy entries from json-export-reader.ts, which are decoded here one at a
+ * time. The JSON export format is written by json-format.ts buildJsonExportBlob.
  * Unreadable or empty data becomes a `damaged` ref (kept visible, restorable);
  * refs from another device's database can't resolve here and are kept as damaged;
  * anything else is dropped. Must run before the record itself is written.
@@ -844,19 +823,12 @@ export async function processImportFile(file: File): Promise<void> {
   }
 
   try {
-    const text = await file.text();
-    let payload;
-    try {
-      payload = JSON.parse(text);
-    } catch {
-      showToast('Invalid file: not valid JSON', 'error');
-      return;
-    }
-
-    if (!isJsonExportPayload(payload)) {
-      showToast('Invalid file: unrecognised format', 'error');
-      return;
-    }
+    // Reads and validates the WHOLE file before anything below can run. Replace
+    // All depends on this: a bad or truncated file must be rejected before
+    // clearStore() wipes the current data. Photos stay in the file as lazy
+    // entries and are decoded one at a time as they are stored.
+    const payload = await openJsonExportFile(file, 'Importing Data');
+    if (!payload) return; // not a usable export; the reason has been shown
 
     // A "Selected items" file holds only part of a plant. Replace All would
     // delete everything else here, so Merge is the only option. (mergeJsonImport
