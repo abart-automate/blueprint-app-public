@@ -6,6 +6,8 @@ import { classifyMediaEntry, entityMediaLists, importInlineMedia, loadEntityMedi
 import { refreshAll, showToast } from './state.js';
 import { hideExportProgress, showExportProgress, updateProgress } from './export.js';
 import { renderPage } from './app.js';
+import { CHECKLIST_SETTING_ID, isJsonExportPayload } from './json-format.js';
+import { errorMessage } from './utils.js';
 /* ============================================================
    RESTORE PHOTOS FROM BACKUP
    Replaces photos whose bytes are unavailable on this device (shown
@@ -116,7 +118,7 @@ export async function restorePhotosFromBackup(): Promise<void> {
     showToast('Invalid file: not valid JSON', 'error');
     return;
   }
-  if (payload?.appName !== 'blueprint' || typeof payload.data !== 'object') {
+  if (!isJsonExportPayload(payload)) {
     showToast('Invalid file: not a Blueprint JSON export', 'error');
     return;
   }
@@ -140,7 +142,7 @@ export async function restorePhotosFromBackup(): Promise<void> {
     }
     const checklist: any[] = (await getSetting('checklistItems')) || [];
     const backupChecklist = new Map<string, any>(
-      ((payload.data.settings || []).find((s: any) => s.id === 'checklistItems')?.value || []).map((c: any) => [c.id, c])
+      ((payload.data.settings || []).find((s: any) => s.id === CHECKLIST_SETTING_ID)?.value || []).map((c: any) => [c.id, c])
     );
     for (const item of checklist) {
       const { map, count } = await findMissing(item);
@@ -184,6 +186,6 @@ export async function restorePhotosFromBackup(): Promise<void> {
   } catch (err) {
     hideExportProgress();
     console.error('Photo restore failed:', err);
-    showToast('Photo restore failed: ' + (err instanceof Error ? err.message : String(err)), 'error');
+    showToast('Photo restore failed: ' + errorMessage(err), 'error');
   }
 }

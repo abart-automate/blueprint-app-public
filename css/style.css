@@ -1253,6 +1253,14 @@ body {
   accent-color: var(--primary);
   cursor: pointer;
 }
+/* Label + optional muted subtitle (e.g. a record's parent area/panel) */
+.child-selector-item-text { display: flex; flex-direction: column; min-width: 0; }
+.child-selector-item-sub { font-size: 12px; color: var(--muted); }
+/* Section heading between groups; shares the merge-review heading style below */
+.child-selector-group-title { padding-top: 10px; }
+.child-selector-group-title:first-child { padding-top: 0; }
+/* Live summary line under the list (e.g. "12 records (3 related) · about 40 MB of photos") */
+.child-selector-summary { font-size: 13px; color: var(--muted); margin: -8px 0 16px; }
 
 /* JSON merge import — conflict review dialog */
 .merge-review-box { max-width: 560px; }
@@ -1271,7 +1279,8 @@ body {
   flex-direction: column;
   gap: 14px;
 }
-.merge-review-group-title {
+.merge-review-group-title,
+.child-selector-group-title {
   font-size: 13px;
   font-weight: 700;
   color: var(--muted);

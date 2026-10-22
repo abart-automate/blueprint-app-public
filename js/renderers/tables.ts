@@ -4,7 +4,7 @@ import type { NetworkPortEntry } from '../utils.js';
 
 import { CARD_TYPE_NET_TYPES, ENTITY, ICON_RM } from '../entity-config.js';
 import { $, showToast, state } from '../state.js';
-import { buildNetworkOptions, esc, getEntityNetworkPorts, getIpPrefix, getNetworkAddrFields } from '../utils.js';
+import { buildNetworkOptions, errorMessage, esc, getEntityNetworkPorts, getIpPrefix, getNetworkAddrFields } from '../utils.js';
 import { CAMERA_ACCEPT, LIBRARY_ACCEPT, createMediaUrl, isVideoMime, processMediaFile, revokeBlobUrlsInContainer, saveNewMedia } from '../media.js';
 import { openMediaLightbox } from '../lightbox.js';
 /* ============================================================
@@ -102,7 +102,7 @@ export function buildMediaPicker(libraryLabel: string, onFiles: (items: MediaIte
       for (const [i, file] of files.entries()) {
         status.textContent = files.length > 1 ? `Processing ${i + 1}/${files.length}…` : 'Processing…';
         try { results.push(await saveNewMedia(await processMediaFile(file))); }
-        catch (err) { showToast(err instanceof Error ? err.message : String(err), 'error'); }
+        catch (err) { showToast(errorMessage(err), 'error'); }
       }
       picker.removeAttribute('aria-busy');
       status.textContent = '';

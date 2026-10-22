@@ -650,16 +650,80 @@ function itemFromRow(ref: MediaRef, row: MediaRow | undefined): MediaItem {
   return { ...ref, blob: row.blob, thumb: row.thumb, width: ref.width ?? row.width, height: ref.height ?? row.height, size: row.size };
 }
 
+/* ---- BASE64 CODEC ----
+   Base64 data URLs are the JSON export's media format (and the oldest stored
+   format). Converting between them and Blobs happens here, and only here.
+   The chunked encoder exists because a whole photo library as base64 strings
+   doesn't fit in a phone's JS heap — see json-format.ts. */
+
+/**
+ * Slice size for encodeBase64Parts(). It must be a multiple of 3: every 3 input
+ * bytes become exactly 4 base64 characters, so a slice of 3n bytes encodes with
+ * no '=' padding, and the encoded slices join into one valid base64 string.
+ * 3 MiB in becomes ~4 MiB of text out, which bounds peak JS memory per step.
+ */
+export const ENCODE_SLICE_BYTES = 3 * 1024 * 1024;
+
+/**
+ * Reads a Blob as a `data:<type>;base64,…` URL through FileReader, which
+ * encodes natively instead of building a binary string in JS.
+ * @param blob - Bytes to encode; its `type` becomes the data-URL MIME type.
+ * @returns The full data URL.
+ */
+export function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as string);
+    reader.onerror = () => reject(reader.error ?? new Error('Could not read file data'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+/**
+ * Encodes a Blob as base64 text split across several small Blobs, with no
+ * `data:` header. Joining the parts in order gives exactly the base64 payload
+ * of blobToDataUrl(blob).
+ *
+ * Memory contract: only one slice's encoded string (~4/3 × `sliceBytes`) is live
+ * in the JS heap at a time. Each slice is moved into a Blob straight away, so
+ * the browser holds it outside the JS heap and the string can be freed. This
+ * keeps exporting a photo library from needing one huge string, the cause of
+ * the mobile out-of-memory crash.
+ *
+ * @param blob - Bytes to encode.
+ * @param sliceBytes - Input bytes per step; must be a multiple of 3 (see ENCODE_SLICE_BYTES).
+ * @returns Base64 text parts in order (empty array for an empty blob).
+ */
+export async function encodeBase64Parts(blob: Blob, sliceBytes: number = ENCODE_SLICE_BYTES): Promise<Blob[]> {
+  if (sliceBytes <= 0 || sliceBytes % 3 !== 0) throw new Error('encodeBase64Parts: sliceBytes must be a positive multiple of 3');
+  const parts: Blob[] = [];
+  for (let offset = 0; offset < blob.size; offset += sliceBytes) {
+    const dataUrl = await blobToDataUrl(blob.slice(offset, offset + sliceBytes));
+    // The slice has no MIME type, so FileReader writes a generic header; keep only the payload after the comma.
+    parts.push(new Blob([dataUrl.slice(dataUrl.indexOf(',') + 1)]));
+  }
+  return parts;
+}
+
+/**
+ * Decodes base64 text (no `data:` header) into raw bytes. This is the shared
+ * core of every base64 → Blob conversion.
+ * @param b64 - Base64 payload; throws (from atob) if it is malformed.
+ */
+export function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
 /* ---- LEGACY CONVERSION ---- */
 
 /** Decodes a base64 data URL into a Blob (MIME type taken from the header). */
 export function base64ToBlob(dataUrl: string): { blob: Blob, mimeType: string } {
   const [header, b64] = dataUrl.split(',');
   const mimeType = (header.match(/:(.*?);/) || [])[1] || 'image/jpeg';
-  const bytes = atob(b64);
-  const arr = new Uint8Array(bytes.length);
-  for (let i = 0; i < bytes.length; i++) arr[i] = bytes.charCodeAt(i);
-  return { blob: new Blob([arr], { type: mimeType }), mimeType };
+  return { blob: new Blob([base64ToBytes(b64)], { type: mimeType }), mimeType };
 }
 
 /* ---- OBJECT URL LIFECYCLE ---- */

@@ -9,7 +9,8 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
  *
  * Same `window = {}` stand-in as utils.test.ts / detail.test.ts: the operations/
  * export import graph assigns a few window.* globals at module load.
- * FileReader isn't in Node; the minimal stand-in below covers _blobToBase64().
+ * FileReader isn't in Node; the minimal stand-in below covers blobToDataUrl()
+ * (and so encodeBase64Parts() and the streaming JSON writer).
  * Image decoding is unavailable here too, so stored items simply get no
  * thumbnail — the pipeline treats that as best-effort, exactly as on a device
  * that can't decode a format.
@@ -64,6 +65,7 @@ const { estimateMediaBytes, getDefaultHeaders, getExportHeaders, _exportMedia } 
 const { mergeUpsert } = await import('./import.js');
 const { migrateInlineMedia, collectOrphanMedia, findOrphanMediaIds, ORPHAN_GRACE_MS } = await import('./media-migration.js');
 const { planMediaRestore } = await import('./media-restore.js');
+const { buildJsonExportBlob, forEachMediaRecord, isJsonExportPayload } = await import('./json-format.js');
 
 const jpeg = (text: string) => new Blob([text], { type: 'image/jpeg' });
 const stored = (text: string, mimeType = 'image/jpeg') =>
@@ -133,6 +135,112 @@ describe('JSON export → import round trip', () => {
     const imported = await _deserializeEntityMedia({ id: 'r3', images: ['data:image/jpeg;base64,'] });
     expect(imported.images).toHaveLength(1);
     expect(imported.images[0].damaged).toBe(true);
+  });
+});
+
+describe('base64 codec', () => {
+  /** Binary bytes 0..n-1 (not just ASCII) so encoding is exercised for real. */
+  const bytesOf = (n: number) => Uint8Array.from({ length: n }, (_, i) => (i * 37 + 11) % 256);
+  const b64Of = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
+
+  it('encodeBase64Parts joins to exactly the one-shot base64, across slice boundaries', async () => {
+    // Sizes around the 3-byte slice: empty, partial final slice, exact multiples, multiple ± 1.
+    for (const size of [0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12]) {
+      const bytes = bytesOf(size);
+      const parts = await media.encodeBase64Parts(new Blob([bytes]), 3);
+      expect(await new Blob(parts).text(), `size ${size}`).toBe(b64Of(bytes));
+      expect(parts).toHaveLength(Math.ceil(size / 3));
+    }
+  });
+
+  it('encodeBase64Parts rejects a slice size that is not a multiple of 3 (would put padding mid-stream)', async () => {
+    await expect(media.encodeBase64Parts(new Blob(['abcd']), 4)).rejects.toThrow(/multiple of 3/);
+  });
+
+  it('base64ToBlob keeps decoding data URLs (now via the shared base64ToBytes core)', async () => {
+    const bytes = bytesOf(9);
+    const { blob, mimeType } = media.base64ToBlob(`data:image/png;base64,${b64Of(bytes)}`);
+    expect(mimeType).toBe('image/png');
+    expect(new Uint8Array(await blob.arrayBuffer())).toEqual(bytes);
+    expect(media.base64ToBytes(b64Of(bytes))).toEqual(bytes);
+  });
+});
+
+describe('streaming JSON export writer', () => {
+  /** A small plant with gallery + slot photos, an unavailable photo, a checklist item photo, and a plain setting. */
+  async function fixture() {
+    const a = await stored('gallery-1');
+    const v = await stored('video-1', 'video/mp4');
+    const n = await stored('nameplate-1');
+    const c = await stored('checklist-1');
+    return {
+      areas: [{ id: 'A1', name: 'Area "1" \ é' }], // quotes, backslash and non-ASCII survive the token splice
+      panels: [],
+      assets: [
+        { id: 'r1', name: 'Pump', images: media.toMediaRefs([a, v]), namedPhotos: { Nameplate: media.toMediaRefs([n]) } },
+        { id: 'r2', name: 'Valve', images: [{ mediaId: 'gone', mimeType: 'image/jpeg' }] },
+      ],
+      settings: [
+        { id: 'checklistItems', value: [{ id: 'c1', label: 'Walkdown', images: media.toMediaRefs([c]) }] },
+        { id: 'plantName', value: 'Plant @@bp-media-0@@' }, // look-alike text is not mistaken for a token
+      ],
+    };
+  }
+
+  it('produces the same payload as the old in-memory exporter, without building it in memory', async () => {
+    const data = await fixture();
+    let photos = 0;
+    const { blob, missing } = await buildJsonExportBlob(data, {}, () => photos++);
+    const payload = JSON.parse(await blob.text());
+
+    // What the previous exporter built: every record through _serializeEntityMedia, checklist items too.
+    const expected = {
+      areas: data.areas,
+      panels: [],
+      assets: [await _serializeEntityMedia(data.assets[0]), await _serializeEntityMedia(data.assets[1])],
+      settings: [
+        { id: 'checklistItems', value: [await _serializeEntityMedia(data.settings[0].value[0] as any)] },
+        data.settings[1],
+      ],
+    };
+    expect(payload.data).toEqual(expected);
+    expect(isJsonExportPayload(payload)).toBe(true);
+    expect(payload).toMatchObject({ appName: 'blueprint', version: 1 });
+    expect(typeof payload.exportedAt).toBe('string');
+    expect(blob.type).toBe('application/json');
+    expect(missing).toBe(1);
+    expect(photos).toBe(5); // 4 written + 1 unavailable: every entry reports progress
+  });
+
+  it('round-trips through the Replace All import path into a fresh database', async () => {
+    const { blob } = await buildJsonExportBlob(await fixture());
+    const payload = JSON.parse(await blob.text());
+    stores.clear();
+    const imported = await _deserializeEntityMedia(payload.data.assets[0]);
+    const { images, slots } = await media.loadEntityMedia(imported);
+    expect(await Promise.all(images.map(i => i.blob!.text()))).toEqual(['gallery-1', 'video-1']);
+    expect(images.map(i => i.mimeType)).toEqual(['image/jpeg', 'video/mp4']);
+    expect(await slots[0][1][0].blob!.text()).toBe('nameplate-1');
+  });
+
+  it('adds the scope tag for "Selected items" exports and omits stores that were not passed', async () => {
+    const { blob } = await buildJsonExportBlob({ areas: [{ id: 'A1' }] }, { scope: { roots: [{ store: 'areas', id: 'A1', name: 'Area 1' }] } });
+    const payload = JSON.parse(await blob.text());
+    expect(payload.scope).toEqual({ roots: [{ store: 'areas', id: 'A1', name: 'Area 1' }] });
+    expect(Object.keys(payload.data)).toEqual(['areas']);
+  });
+
+  it('forEachMediaRecord visits entity rows and checklist items, not other settings', async () => {
+    const visited: string[] = [];
+    forEachMediaRecord(await fixture(), (record, store) => visited.push(`${store}:${record.id}`));
+    expect(visited).toEqual(['areas:A1', 'assets:r1', 'assets:r2', 'settings:c1']);
+  });
+
+  it('isJsonExportPayload rejects files that are not Blueprint exports', () => {
+    expect(isJsonExportPayload(null)).toBe(false);
+    expect(isJsonExportPayload({ appName: 'other', version: 1, data: {} })).toBe(false);
+    expect(isJsonExportPayload({ appName: 'blueprint', data: {} })).toBe(false);
+    expect(isJsonExportPayload({ appName: 'blueprint', version: 1, data: null })).toBe(false);
   });
 });
 

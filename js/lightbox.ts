@@ -3,6 +3,7 @@ import type { MediaItem } from './media.js';
 import { saveMediaFilesToDevice } from './device-save.js';
 import { createMediaUrl, isVideoMime, mediaItemExtension, revokeTrackedMediaUrl } from './media.js';
 import { showToast } from './state.js';
+import { errorMessage } from './utils.js';
 /* ============================================================
    LIGHTBOX
    Fullscreen photo/video viewer built on PhotoSwipe v5: pinch / wheel
@@ -54,7 +55,7 @@ async function saveLightboxItem(item: MediaItem | undefined): Promise<void> {
   try {
     await saveMediaFilesToDevice([file]);
   } catch (err) {
-    showToast('Could not save photo: ' + (err instanceof Error ? err.message : String(err)), 'error');
+    showToast('Could not save photo: ' + errorMessage(err), 'error');
   }
 }
 

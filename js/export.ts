@@ -6,10 +6,15 @@ import type { MediaFields, MediaItem } from './media.js';
 import { getAll, getSetting } from './db.js';
 import { ASSIGN_STORE_MAP, ENTITY } from './entity-config.js';
 import { confirm, showToast } from './state.js';
-import { calcChecklistAutoItems, getEffectiveFields } from './utils.js';
+import { calcChecklistAutoItems, errorMessage, getEffectiveFields } from './utils.js';
 import { collectEntityMedia, isMediaRef, loadEntityMedia, mediaFileNames, readMediaForExport, sanitizeFilename } from './media.js';
 import { getRunningBuild } from './app.js';
 import { saveBlob, saveMediaFilesToDevice, shouldShareFiles } from './device-save.js';
+import { REF_FIELD_MAP } from './entity-refs.js';
+
+// REF_FIELD_MAP moved to entity-refs.ts (the single definition of entity
+// references); re-exported here because import.ts reads it from this module.
+export { REF_FIELD_MAP };
 // ZIP Export Module for Blueprint App
 // Exports object hierarchy: Areas > Panels > (Power/Safety/Assets)
 // Unassigned items go in "Field Folder" directories
@@ -36,17 +41,8 @@ export async function exportToZip(): Promise<void> {
     // With original-resolution photos a full export can exceed what a phone can
     // hold in memory while JSZip builds the archive — warn before trying.
     const mediaBytes = estimateMediaBytes([...areas, ...panels, ...power, ...safety, ...assets, ...checklistCustom]);
-    if (mediaBytes > ZIP_SIZE_WARN_BYTES) {
-      hideExportProgress();
-      const proceed = await confirm(
-        'Large export',
-        `This export contains about ${formatBytes(mediaBytes)} of photos and videos, which may be too large ` +
-        `for this device to build in one ZIP. Use "Download All Photos" on individual items if it fails. Continue?`,
-        { yesLabel: 'Export', yesClass: 'btn-primary' }
-      );
-      if (!proceed) return;
-      showExportProgress('Starting export...');
-    }
+    if (!(await confirmLargeExport(mediaBytes, 'ZIP'))) return;
+    showExportProgress('Starting export...'); // reopen in case the prompt closed it (no-op visually otherwise)
 
     _zipMissingMedia = 0;
 
@@ -134,7 +130,7 @@ export async function exportToZip(): Promise<void> {
   } catch (error) {
     console.error('Export failed:', error);
     hideExportProgress();
-    showToast('Export failed: ' + (error instanceof Error ? error.message : String(error)), 'error');
+    showToast('Export failed: ' + errorMessage(error), 'error');
   }
 }
 
@@ -234,7 +230,7 @@ export async function exportExcel(): Promise<void> {
   } catch (error) {
     console.error('Excel export failed:', error);
     hideExportProgress();
-    showToast('Excel export failed: ' + (error instanceof Error ? error.message : String(error)), 'error');
+    showToast('Excel export failed: ' + errorMessage(error), 'error');
   }
 }
 
@@ -680,14 +676,6 @@ export function prettifyKey(key: string): string {
     .trim();
 }
 
-export const REF_FIELD_MAP: Record<string, EntityType> = {
-  areaId:    'areas',
-  panelId:   'panels',
-  powerId:   'power',
-  safetyId:  'safety',
-  networkId: 'networks',
-};
-
 export function buildMap(items: DbRecord[]): Map<string, DbRecord> {
   return new Map(items.map(item => [item.id as string, item]));
 }
@@ -699,8 +687,41 @@ export function sanitizeSheetName(name: string): string {
 
 /* ---- SAVING GENERATED FILES (desktop, Android, iOS) ---- */
 
-/** Above this much media, exportToZip() asks before building one big archive. */
-export const ZIP_SIZE_WARN_BYTES = 500 * 1024 * 1024;
+/**
+ * Above this much media (original bytes), the ZIP and JSON exports ask before
+ * building one large file. See confirmLargeExport().
+ */
+export const LARGE_EXPORT_WARN_BYTES = 500 * 1024 * 1024;
+
+/** Per-format advice in the large-export prompt: what to do if the device can't build the file. */
+const LARGE_EXPORT_ADVICE: Record<'ZIP' | 'JSON', string> = {
+  ZIP:  'to build in one ZIP. Use "Download All Photos" on individual items if it fails.',
+  JSON: 'to save as one JSON file (base64 makes it about a third larger). Use "JSON — Selected items" to export part of the plant if it fails.',
+};
+
+/**
+ * Asks the user whether to go ahead with an export whose media exceeds
+ * LARGE_EXPORT_WARN_BYTES. Resolves true straight away (no prompt) when it
+ * doesn't. Shared by exportToZip() and the JSON exportData(), so both formats
+ * use the same threshold and wording.
+ *
+ * Side effect: closes the export progress modal before showing the prompt (the
+ * two would otherwise stack). A caller that continues reopens it.
+ *
+ * @param mediaBytes - Estimated original media size (estimateMediaBytes()).
+ * @param kind - Which export format, for the advice text.
+ * @returns true to proceed, false if the user cancelled.
+ */
+export async function confirmLargeExport(mediaBytes: number, kind: 'ZIP' | 'JSON'): Promise<boolean> {
+  if (mediaBytes <= LARGE_EXPORT_WARN_BYTES) return true;
+  hideExportProgress();
+  return confirm(
+    'Large export',
+    `This export contains about ${formatBytes(mediaBytes)} of photos and videos, which may be too large ` +
+    `for this device ${LARGE_EXPORT_ADVICE[kind]} Continue?`,
+    { yesLabel: 'Export', yesClass: 'btn-primary' }
+  );
+}
 
 /**
  * Hands a just-generated export to the user and closes the progress modal.
@@ -738,7 +759,7 @@ export async function deliverExport(blob: Blob, filename: string): Promise<boole
         resolve(true);
       } catch (err) {
         hideExportProgress();
-        showToast('Could not save file: ' + (err instanceof Error ? err.message : String(err)), 'error');
+        showToast('Could not save file: ' + errorMessage(err), 'error');
         resolve(false);
       }
     });
@@ -1012,7 +1033,7 @@ export async function downloadEntityMediaToDevice(
       showToast(`${missing} unavailable photo(s) could not be included.`, 'error');
     }
   } catch (err) {
-    showToast('Photo download failed: ' + (err instanceof Error ? err.message : String(err)), 'error');
+    showToast('Photo download failed: ' + errorMessage(err), 'error');
   }
 }
 

@@ -2,11 +2,13 @@ import type { DbRecord } from './db.js';
 import type { EntityType } from './entity-config.js';
 
 import { getAll, getById, setSetting, upsert } from './db.js';
-import { ASSIGN_STORE_MAP, ENTITY } from './entity-config.js';
+import { ENTITY } from './entity-config.js';
 import { $, confirm, refreshAll, showToast, state } from './state.js';
 import { _deserializeEntityMedia, _serializeEntityMedia, uniqueCopyName } from './operations.js';
 import { renderPage } from './app.js';
-import { REF_FIELD_MAP } from './export.js';
+import { MERGE_REF_STORE_KEYS, mapRefsDeep } from './entity-refs.js';
+import { CHECKLIST_SETTING_ID } from './json-format.js';
+import { errorMessage } from './utils.js';
 // JSON Merge Import Module
 // Non-destructive alternative to the "Replace All" JSON import in operations.js.
 // Detects name/ID matches between the imported file and existing data, lets the
@@ -14,17 +16,17 @@ import { REF_FIELD_MAP } from './export.js';
 // everything else as new records. Mirrors the two-phase strategy already used by
 // the XLSX merge importer in import.js (build maps, then resolve cross-references).
 //
-// Dependencies: entity-config.js (ENTITY, ASSIGN_STORE_MAP), export.js (REF_FIELD_MAP),
+// Dependencies: entity-config.js (ENTITY), entity-refs.js (reference rules + traversal),
+//               json-format.js (CHECKLIST_SETTING_ID),
 //               state.js (state, confirm, showToast), db.js (getAll, upsert, setSetting),
 //               operations.js (uniqueCopyName, _serializeEntityMedia, _deserializeEntityMedia),
 //               app.js (refreshAll, renderPage)
 
 export const MERGE_STORE_ORDER: readonly EntityType[] = ['areas', 'panels', 'power', 'safety', 'networks', 'assets'];
 
-// Ref-field keys whose values are entity ids, mapped to the store they point into.
-// REF_FIELD_MAP (export.js) already covers areaId/panelId/powerId/safetyId/networkId;
-// assetId is added here for cross-asset references (e.g. switchPorts[].assetId).
-export const MERGE_REF_STORE_KEYS: Record<string, string> = { ...REF_FIELD_MAP, assetId: 'assets' };
+// Fixed-store ref keys now live in entity-refs.ts (the single definition of what
+// a reference is, shared with the scoped exporter); re-exported for existing importers.
+export { MERGE_REF_STORE_KEYS };
 
 export interface MergeConflict {
   store: EntityType;
@@ -228,39 +230,25 @@ export function showJsonMergeReview(plan: MergePlan): Promise<MergePlan | null> 
    ============================================================ */
 
 /**
- * Recursively rewrites entity/id reference fields using the remap tables built up
- * as each store is processed. Single generic rule (driven by MERGE_REF_STORE_KEYS /
- * ASSIGN_STORE_MAP) instead of hand-coding every nested structure (switchPorts,
- * slots[].networkPorts, wiring arrays, etc).
+ * Rewrites every entity reference in `value` from its imported id to the id it
+ * was saved under here, using the remap tables built up as each store is
+ * processed. Ids with no entry (records not in the file, or not yet processed)
+ * are kept as-is.
  *
- * Kept honestly generic per the TS migration plan: this walks arbitrary nested
- * JSON (not just entity records), so `value: T` in, `T` out (identity-preserving,
- * like structuredClone<T>) is the correct type — typing it against a specific
- * EntityRecord union would be actively wrong and require unsafe casts. The
- * recursive walk itself is done through `any`, relying on the runtime shape
- * checks below (Array.isArray, typeof, instanceof Blob) as the real safety net.
+ * What counts as a reference (fixed-store keys like `networkId` or `assetId`,
+ * `assignedToId` via `assignedToType`, and PLC power-bus `refId` via its
+ * sibling `type`) and how nested structures (switchPorts, slots[].networkPorts,
+ * slots[].powerBus, wiring tables, …) are walked are both defined once in
+ * entity-refs.ts (refStoreFor / mapRefsDeep). The scoped exporter uses the same
+ * definition, so the two can't drift apart. Before this was shared, `refId`
+ * was missing here, and power-bus links broke when merged into another install.
+ *
+ * Generic `T` in, `T` out, because this walks arbitrary nested JSON, not one
+ * record shape (see mapRefsDeep).
  * @param remapTables - storeName -> (oldId -> newId)
  */
 export function remapRefsDeep<T>(value: T, remapTables: Record<string, Record<string, string>>): T {
-  if (Array.isArray(value)) return value.map(v => remapRefsDeep(v, remapTables)) as T;
-  if (value === null || typeof value !== 'object' || value instanceof Blob) return value;
-
-  const src = value as Record<string, any>;
-  const out: Record<string, any> = {};
-  for (const [key, val] of Object.entries(src)) {
-    if (key === 'assignedToId') {
-      const refStore = (ASSIGN_STORE_MAP as Record<string, string | null>)[src.assignedToType || ''] || null;
-      out[key] = (refStore && val && remapTables[refStore]?.[val]) || val;
-      continue;
-    }
-    const refStore = MERGE_REF_STORE_KEYS[key];
-    if (refStore && typeof val === 'string' && val) {
-      out[key] = remapTables[refStore]?.[val] ?? val;
-    } else {
-      out[key] = remapRefsDeep(val, remapTables);
-    }
-  }
-  return out as T;
+  return mapRefsDeep(value, (store, id) => remapTables[store]?.[id] ?? id);
 }
 
 export function _stripSystemFields(entity: Record<string, any>): Record<string, any> {
@@ -280,8 +268,8 @@ export async function _mergeSettings(payload: MergePayload): Promise<void> {
   const existingIds = new Set(existingSettings.map(s => s.id));
 
   for (const item of importedSettings) {
-    if (item.id === 'checklistItems') {
-      const existingChecklist = existingSettings.find(s => s.id === 'checklistItems');
+    if (item.id === CHECKLIST_SETTING_ID) {
+      const existingChecklist = existingSettings.find(s => s.id === CHECKLIST_SETTING_ID);
       const existingLabels = new Set(((existingChecklist?.value || []) as any[]).map(c => c.label));
       // Filter first so only checklist items actually being added get their
       // photos decoded and stored (one at a time — see _deserializeEntityMedia).
@@ -290,7 +278,7 @@ export async function _mergeSettings(payload: MergePayload): Promise<void> {
         newItems.push(await _deserializeEntityMedia(c));
       }
       if (newItems.length) {
-        await setSetting('checklistItems', [...(existingChecklist?.value || []), ...newItems]);
+        await setSetting(CHECKLIST_SETTING_ID, [...(existingChecklist?.value || []), ...newItems]);
       }
       continue;
     }
@@ -400,6 +388,6 @@ export async function mergeJsonImport(payload: MergePayload): Promise<void> {
     await applyJsonMergePlan(payload, resolvedPlan);
   } catch (err) {
     console.error('Merge import failed:', err);
-    showToast('Merge import failed: ' + (err instanceof Error ? err.message : String(err)), 'error');
+    showToast('Merge import failed: ' + errorMessage(err), 'error');
   }
 }

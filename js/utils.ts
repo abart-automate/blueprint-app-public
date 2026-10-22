@@ -23,6 +23,18 @@ export function assertNever(value: never): never {
   throw new Error(`Unhandled case: ${JSON.stringify(value)}`);
 }
 
+/* ---- ERROR MESSAGES ---- */
+
+/**
+ * Human-readable text for a caught value of unknown type: `Error.message` for an
+ * Error, otherwise its string form (a rejected promise can carry anything).
+ * Every user-facing failure toast goes through this so the real cause is shown,
+ * rather than each call site repeating the `instanceof Error` check.
+ */
+export function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
 /* ---- HTML ESCAPING ---- */
 
 export function esc(str: unknown): string {
