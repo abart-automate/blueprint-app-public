@@ -74,7 +74,27 @@ export async function readAll(page: Page): Promise<Record<StoreName, Rec[]>> {
 }
 
 export async function readRecord(page: Page, name: StoreName, id: string): Promise<Rec | undefined> {
-  return (await readStore(page, name)).find(r => r.id === id);
+  // One get() by key — not readStore(), which would pull the whole store on every poll.
+  return page.evaluate(async ({ dbName, name, id }) => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open(dbName);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    if (!db.objectStoreNames.contains(name)) { db.close(); return undefined; }
+    const row = await new Promise<any>((resolve, reject) => {
+      const req = db.transaction(name).objectStore(name).get(id);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    const strip = (v: any): any =>
+      v instanceof Blob ? { __blob: v.size }
+      : Array.isArray(v) ? v.map(strip)
+      : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, strip(x)]))
+      : v;
+    return row === undefined ? undefined : strip(row);
+  }, { dbName: DB_NAME, name, id });
 }
 
 /** Resolves once init() has finished and the first page has rendered. */

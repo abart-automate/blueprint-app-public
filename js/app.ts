@@ -1170,6 +1170,9 @@ export function areaCardHTML(area: DbRecord, counts: { panels: number, power: nu
 }
 
 /* ---- LIST VIEW ---- */
+/** Cards renderList builds per batch: the first batch at once, the rest on scroll. */
+const LIST_BATCH = 150;
+
 export async function renderList(type: EntityType, opts: { preFilter?: (item: DbRecord) => boolean, label?: string, plural?: string, chipField?: string } = {}): Promise<void> {
   await loadCache(['areas', 'panels', 'power', 'safety', 'networks', 'assets']);
   let items = state.cache[type] || [];
@@ -1199,6 +1202,7 @@ export async function renderList(type: EntityType, opts: { preFilter?: (item: Db
 
   const list = el.main.querySelector('#card-list') as HTMLElement;
   let activeParent = 'all';
+  let observer: IntersectionObserver | null = null;
 
   const render = () => {
     // Revoke outgoing card thumbnail blob URLs before replacing the card list.
@@ -1206,6 +1210,8 @@ export async function renderList(type: EntityType, opts: { preFilter?: (item: Db
     // revoked on every re-render to prevent unbounded accumulation toward the per-page
     // blob URL cap. Covers both the empty-state and populated-state branches below.
     revokeBlobUrlsInContainer(list);
+    observer?.disconnect();
+    observer = null;
     const q     = (el.main.querySelector('#list-search') as HTMLInputElement | null)?.value?.toLowerCase() || '';
     const shown = items.filter(item => {
       const matchQ = !q || item.name?.toLowerCase().includes(q) || item.description?.toLowerCase().includes(q) || item.tag?.toLowerCase().includes(q);
@@ -1220,19 +1226,48 @@ export async function renderList(type: EntityType, opts: { preFilter?: (item: Db
       return;
     }
 
-    list.innerHTML = shown.map(item => cardHTML(type, item)).join('');
-    list.querySelectorAll('.card').forEach(card0 => {
-      const card = card0 as HTMLElement;
-      card.addEventListener('click', () => openDetail(type, card.dataset.id as string));
-    });
-    list.querySelectorAll('.card-delete-btn').forEach(btn0 => {
-      const btn = btn0 as HTMLElement;
-      btn.addEventListener('click', e => {
-        e.stopPropagation();
-        deleteItem(type, btn.dataset.id as string, btn.dataset.name as string);
-      });
-    });
+    // Large plants have thousands of records: build the first batch of cards now
+    // and the rest as the user scrolls near the end, rather than laying out every
+    // card up front. Search and the filter chips always cover all items.
+    list.innerHTML = '';
+    let rendered = 0;
+    const sentinel = document.createElement('div');
+    sentinel.className = 'card-list-sentinel';
+    sentinel.style.height = '1px'; // a zero-height target may never report as intersecting
+    list.appendChild(sentinel);
+    const appendBatch = () => {
+      const batch = shown.slice(rendered, rendered + LIST_BATCH);
+      rendered += batch.length;
+      sentinel.insertAdjacentHTML('beforebegin', batch.map(item => cardHTML(type, item)).join(''));
+      if (rendered >= shown.length) { observer?.disconnect(); observer = null; sentinel.remove(); return; }
+      // Re-observing always delivers a fresh report, so if the end of the list is
+      // still near the viewport (fast fling, tall screen) the next batch follows;
+      // waiting for a visibility *change* alone can stall.
+      if (observer) { observer.unobserve(sentinel); observer.observe(sentinel); }
+    };
+    if (shown.length > LIST_BATCH && typeof IntersectionObserver !== 'undefined') {
+      observer = new IntersectionObserver(entries => {
+        if (entries.some(en => en.isIntersecting)) appendBatch();
+      }, { rootMargin: '800px 0px' });
+      appendBatch();
+      observer?.observe(sentinel);
+    } else {
+      while (rendered < shown.length) appendBatch();
+    }
   };
+
+  // One delegated listener covers every card, including later batches.
+  list.addEventListener('click', e => {
+    const target = e.target as HTMLElement;
+    const del = target.closest('.card-delete-btn') as HTMLElement | null;
+    if (del && list.contains(del)) {
+      e.stopPropagation();
+      deleteItem(type, del.dataset.id as string, del.dataset.name as string);
+      return;
+    }
+    const card = target.closest('.card') as HTMLElement | null;
+    if (card && list.contains(card) && card.dataset.id) openDetail(type, card.dataset.id);
+  });
 
   (el.main.querySelector('#list-search') as HTMLElement).addEventListener('input', render);
   el.main.addEventListener('chip-change', e => { activeParent = (e as CustomEvent).detail; render(); });

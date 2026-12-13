@@ -2,7 +2,7 @@ import type { DbRecord, StoreName } from './db.js';
 import type { EntityType, FormType } from './entity-config.js';
 import type { MediaItem } from './media.js';
 
-import { getAll } from './db.js';
+import { getAll, storeGeneration } from './db.js';
 /* ============================================================
    APPLICATION STATE & DOM REFERENCES
    Central state object, DOM element cache, toast/confirm UI,
@@ -420,11 +420,21 @@ export function promptInput(title: string, msg: string, defaultValue: string = '
 
 /* ---- CACHE & REFS ---- */
 
+/** storeGeneration() of each store as of its last full read into state.cache. */
+const _cachedGeneration: Partial<Record<StoreName, number>> = {};
+
+/**
+ * Loads stores into state.cache/state.refs — skipping any store nothing has
+ * written to since it was last loaded (see storeGeneration() in db.ts).
+ */
 export async function loadCache(storeNames: StoreName[]): Promise<void> {
   await Promise.all(storeNames.map(async name => {
+    const gen = storeGeneration(name);
+    if (state.cache[name] && _cachedGeneration[name] === gen) return;
     const records = await getAll(name);
     state.cache[name] = records;
     state.refs[name]  = Object.fromEntries(records.map(i => [i.id, i]));
+    _cachedGeneration[name] = gen; // a write during the read changed the generation → re-read next time
   }));
 }
 

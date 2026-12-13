@@ -12,7 +12,8 @@ import { describe, it, expect, beforeEach } from 'vitest';
 const { resetDb, fakeMediaItem } = await import('./test/idb-setup.js');
 const { upsert, getById, getAll, getSetting, setSetting, remove, replaceStores } = await import('./db.js');
 const { validateSlotUniqueIp, validateUniqueIp } = await import('./operations.js');
-const { state, refreshAll } = await import('./state.js');
+const { state, refreshAll, loadCache } = await import('./state.js');
+const { storeGeneration } = await import('./db.js');
 const { persistDetailItem, persistDetailMedia } = await import('./renderers/detail.js');
 
 beforeEach(resetDb);
@@ -156,5 +157,42 @@ describe('IP uniqueness includes PLC card ports (#8)', () => {
   it('does not flag a card against its own stored copy, or the same IP on another network', () => {
     expect(validateSlotUniqueIp('rack', rack.slots[0], [hmi, rack])).toBeNull();
     expect(validateUniqueIp({ id: 'x', networkPorts: [{ networkId: 'other', ipAddress: '192.0.2.20' }] }, [hmi, rack])).toBeNull();
+  });
+});
+
+describe('loadCache skips stores nothing has written to', () => {
+  /** Counts full-store reads made by `work`. */
+  async function countGetAll(work: () => Promise<void>): Promise<number> {
+    const orig = IDBObjectStore.prototype.getAll;
+    let n = 0;
+    IDBObjectStore.prototype.getAll = function (this: IDBObjectStore, ...args: any[]) { n++; return orig.apply(this, args as any); };
+    try { await work(); } finally { IDBObjectStore.prototype.getAll = orig; }
+    return n;
+  }
+
+  it('reads once, then not again until a write', async () => {
+    await upsert('areas', { id: 'a1', name: 'Test Area A' });
+    expect(await countGetAll(() => loadCache(['areas']))).toBe(1);
+    expect(await countGetAll(() => loadCache(['areas']))).toBe(0);
+
+    await upsert('areas', { id: 'a2', name: 'Test Area B' });
+    expect(await countGetAll(() => loadCache(['areas']))).toBe(1);
+    expect(state.cache.areas?.map(a => a.name).sort()).toEqual(['Test Area A', 'Test Area B']);
+  });
+
+  it('only the written store is re-read', async () => {
+    await refreshAll();
+    await upsert('panels', { name: 'Test Panel' });
+    expect(await countGetAll(() => refreshAll())).toBe(1);
+  });
+
+  it("re-reads after another tab announces a write to that store", async () => {
+    await loadCache(['areas']);
+    const before = storeGeneration('areas');
+    const otherTab = new BroadcastChannel('blueprint-db-writes');
+    otherTab.postMessage(['areas']);
+    await expect.poll(() => storeGeneration('areas')).not.toBe(before);
+    otherTab.close();
+    expect(await countGetAll(() => loadCache(['areas']))).toBe(1);
   });
 });

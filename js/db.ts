@@ -41,8 +41,48 @@ export async function initDB(): Promise<IDBDatabase> {
   });
 }
 
+/* ---- Write generations ----
+   A per-store counter that changes whenever the store may have changed, so
+   loadCache() (state.ts) can skip re-reading stores nothing wrote to — on a
+   large plant each full read of `assets` is a noticeable cost, and it used to
+   happen on every navigation and every detail-panel open. Bumped when a
+   read-write transaction starts (so a read racing a write is never treated as
+   current) and again when it settles; other tabs' commits arrive over a
+   BroadcastChannel. invalidateAllStores() covers anything else (e.g. a page
+   restored from the back/forward cache, which may have missed messages). */
+const _generation: Partial<Record<StoreName, number>> = {};
+const _writeChannel = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel('blueprint-db-writes');
+
+function bumpGeneration(stores: StoreName | StoreName[], announce = false): void {
+  const list = Array.isArray(stores) ? stores : [stores];
+  for (const s of list) _generation[s] = (_generation[s] || 0) + 1;
+  if (announce) _writeChannel?.postMessage(list);
+}
+if (_writeChannel) _writeChannel.onmessage = e => { if (Array.isArray(e.data)) bumpGeneration(e.data as StoreName[]); };
+
+/** Changes whenever `name` may have been written (here or in another tab). */
+export function storeGeneration(name: StoreName): number {
+  return _generation[name] || 0;
+}
+
+/** Treat every store as changed: the next loadCache() re-reads all of them. */
+export function invalidateAllStores(): void {
+  bumpGeneration([...STORES]);
+}
+
+/** Opens a read-write transaction and keeps the write generations in step with it. */
+function writeTransaction(stores: StoreName | StoreName[]): IDBTransaction {
+  const t = (_db as IDBDatabase).transaction(stores, 'readwrite');
+  bumpGeneration(stores);
+  const settle = (announce: boolean) => () => bumpGeneration(stores, announce);
+  t.addEventListener('complete', settle(true));
+  t.addEventListener('abort', settle(false));
+  return t;
+}
+
 export function tx(name: StoreName, mode: IDBTransactionMode = 'readonly'): IDBObjectStore {
-  return (_db as IDBDatabase).transaction(name, mode).objectStore(name);
+  const t = mode === 'readwrite' ? writeTransaction(name) : (_db as IDBDatabase).transaction(name, mode);
+  return t.objectStore(name);
 }
 
 export async function getAll(name: StoreName): Promise<DbRecord[]> {
@@ -73,7 +113,7 @@ function writeTx<T>(stores: StoreName | StoreName[], work: (t: IDBTransaction) =
     let result: T;
     let t: IDBTransaction;
     try {
-      t = (_db as IDBDatabase).transaction(stores, 'readwrite');
+      t = writeTransaction(stores);
       result = work(t);
     } catch (err) { rej(err); return; }
     t.oncomplete = () => res(result);
@@ -146,7 +186,7 @@ export async function getAllKeys(name: StoreName): Promise<string[]> {
 export async function removeMany(name: StoreName, ids: string[]): Promise<void> {
   if (!ids.length) return;
   return new Promise((res, rej) => {
-    const t = (_db as IDBDatabase).transaction(name, 'readwrite');
+    const t = writeTransaction(name);
     const store = t.objectStore(name);
     ids.forEach(id => store.delete(id));
     t.oncomplete = () => res();

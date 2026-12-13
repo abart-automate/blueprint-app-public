@@ -1,6 +1,6 @@
 import type { EntityConfig } from './entity-config.js';
 
-import { getSetting, initDB } from './db.js';
+import { getSetting, initDB, invalidateAllStores } from './db.js';
 import { ENTITY, assertEntityConfigComplete } from './entity-config.js';
 import { initEl, showToast, state } from './state.js';
 import { esc, initLayoutDetection } from './utils.js';
@@ -22,6 +22,18 @@ export async function init(): Promise<void> {
        el.*. See state.js for why this is an explicit call rather than a
        script-load side effect. */
     initEl();
+
+    /* The nav is visible (and tappable) well before wireEvents() below — a
+       second or more on a phone with a large plant. Remember a nav tap made in
+       that window and go there once startup finishes, instead of dropping it. */
+    let requestedPage: string | null = null;
+    const captureEarlyNav = (e: Event) => {
+      const btn = (e.target as Element | null)?.closest?.('.nav-btn') as HTMLElement | null;
+      if (!btn?.dataset.page) return;
+      requestedPage = btn.dataset.page;
+      document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b === btn));
+    };
+    document.addEventListener('click', captureEarlyNav, true);
 
     /* Opt-in dev-mode check for gaps in ENTITY's lookup tables (see
        assertEntityConfigComplete() in entity-config.js). Not run by default
@@ -57,10 +69,11 @@ export async function init(): Promise<void> {
        before the resize handle listener is attached. */
     await applyPersistedListPaneWidth();
 
+    document.removeEventListener('click', captureEarlyNav, true);
     wireEvents();
     initVisibilityRefresh();
 
-    const hash = window.location.hash.replace('#', '') || 'home';
+    const hash = requestedPage || window.location.hash.replace('#', '') || 'home';
     const startPage = ((ENTITY as Record<string, EntityConfig>)[hash] || hash === 'home' || hash === 'checklist') ? hash : 'home';
     navigate(startPage);
     initInstallPrompt();
@@ -141,6 +154,9 @@ async function runMediaStorageUpgrade(): Promise<void> {
 export function initVisibilityRefresh(): void {
   document.addEventListener('visibilitychange', async () => {
     if (document.visibilityState !== 'visible') return;
+    // Another tab may have written while this one was hidden or frozen (and a
+    // frozen tab can miss the cross-tab write messages) — re-read on next use.
+    invalidateAllStores();
     // Don't interrupt an in-progress edit in the detail panel or form sheet.
     if (state.detailType || state.formType) return;
     await renderPage();
@@ -150,6 +166,7 @@ export function initVisibilityRefresh(): void {
     // Only re-render when the browser served this page from bfcache, not on a normal load
     // (which already triggers navigate() → renderPage() via init()).
     if (!e.persisted) return;
+    invalidateAllStores(); // restored from bfcache: write messages may have been missed
     if (state.detailType || state.formType) return;
     await renderPage();
   });
