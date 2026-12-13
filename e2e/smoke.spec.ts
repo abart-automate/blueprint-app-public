@@ -38,18 +38,18 @@ test.describe('boot', () => {
   });
 
   test('first visit does not reload the page on its own', async ({ page }) => {
-    // KNOWN BUG: on first install sw.js's activate handler calls
-    // clients.claim(), which fires `controllerchange`, and index.html's
-    // handler reloads unconditionally (it should only reload when
-    // hadController was true — i.e. a consented update). Anything typed
-    // during the first ~second of a first visit is lost. Remove test.fail()
-    // once fixed; Playwright flags it as soon as it starts passing.
-    test.fail();
-    let navigations = 0;
-    page.on('framenavigated', f => { if (f === page.mainFrame()) navigations++; });
+    // Regression: on first install sw.js's activate handler calls
+    // clients.claim(), which fires `controllerchange`; index.html used to
+    // reload on it unconditionally, discarding anything typed in the first
+    // second of a first visit. It now reloads only for a consented update.
+    // Count full document loads — framenavigated would also count the app's
+    // own same-document hash change to #home on startup.
+    let loads = 0;
+    page.on('load', () => { loads++; });
     await page.goto('/');
     await waitForSwSettled(page);
-    expect(navigations).toBe(1);
+    await page.waitForTimeout(500); // give a claim-triggered reload time to start
+    expect(loads).toBe(1);
   });
 });
 

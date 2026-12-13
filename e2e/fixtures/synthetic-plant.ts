@@ -34,7 +34,7 @@ export const syntheticPlant: Dataset = {
     { id: IDS.power, name: 'Test Power 1', panelId: IDS.panel, ...stamp },
   ],
   networks: [
-    { id: IDS.network, name: 'Test Network 1', powerId: IDS.power, ...stamp },
+    { id: IDS.network, name: 'Test Network 1', networkType: 'Ethernet', powerId: IDS.power, ...stamp },
   ],
   assets: [
     {
@@ -47,7 +47,7 @@ export const syntheticPlant: Dataset = {
       id: IDS.rack, name: 'Test PLC Rack 1', assetClass: 'PLC',
       areaId: IDS.area, panelId: IDS.panel,
       slots: [
-        { slotNumber: 0, name: 'Test CPU',       cardType: 'Controller', networkPorts: [] },
+        { slotNumber: 0, name: 'Test CPU',       cardType: 'Controller', networkPorts: [{ portNumber: 1, networkId: IDS.network, ipAddress: '192.0.2.20' }] },
         { slotNumber: 1, name: 'Test Spare Card', cardType: 'Specialty',  terminalWiring: [] },
       ],
       ...stamp,

@@ -37,7 +37,7 @@
 // gated-activation pattern below (waiting worker + SKIP_WAITING message on
 // user consent) is adopted for predictability of *when* control transfers,
 // not because that was an active bug for this app's architecture.
-const SW_BUILD = '20261213T2222Z-bec0716';
+const SW_BUILD = '20261213T2304Z-56807d9';
 
 const CACHE_NAME = `plant-asset-${SW_BUILD}`;
 

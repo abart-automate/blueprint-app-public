@@ -2,13 +2,13 @@ import type { DbRecord } from './db.js';
 import type { AssetChildLookup, EntityConfig, EntityType, FieldDef } from './entity-config.js';
 import type { NormalizedMediaItem } from './utils.js';
 
-import { clearStore, getAll, getById, getSetting, remove, setSetting, upsert } from './db.js';
+import { getAll, getById, getSetting, remove, replaceStores, setSetting, upsert } from './db.js';
 import { ASSET_CLASS_NETWORK_PORTS, CARD_TYPE_IO_TYPES, CARD_TYPE_NET_TYPES, CARD_TYPE_TERMINAL_TYPES, ENTITY, FORM_TYPE, PLC_CARD_TYPE_FIELDS } from './entity-config.js';
-import { $, confirm, confirmThreeWay, promptInput, refreshAll, showToast, state } from './state.js';
+import { $, confirm, confirmThreeWay, el, promptInput, refreshAll, showToast, state } from './state.js';
 import { assertNever, base64ToMediaItem, freshenMediaItems, getEffectiveFields, isSwitchAsset, itemTables, renumberSlots, revokeAllMediaUrls } from './utils.js';
-import { flushPendingAutosave, renderDetail } from './renderers/detail.js';
+import { flushPendingAutosave, renderDetail, resetAutosaveSession } from './renderers/detail.js';
 import { savePartsLibForm } from './parts-library.js';
-import { closeDetail, closeSheet, openDetail, refreshHistoryUi, renderPage } from './app.js';
+import { _closeDetailImmediate, closeDetail, closeSheet, loadEditHistory, openDetail, refreshHistoryUi, renderPage } from './app.js';
 import { stripDeletedRefs, withSlotUids } from './integrity.js';
 import { exportExcel, exportToZip } from './export.js';
 import { processXlsxImport } from './import.js';
@@ -34,7 +34,27 @@ export const _getChildren = (type: EntityType): EntityConfig['getChildren'] => E
 /**
  * Dispatcher: routes to the appropriate save handler based on state.formType.
  */
+let _saveInFlight = false;
+
 export async function saveForm(): Promise<void> {
+  // One save at a time: a double-click (or a second tap while a slow save —
+  // media freshening, IndexedDB — is still running) used to run the whole
+  // save twice, creating a duplicate record for a new item.
+  if (_saveInFlight) return;
+  _saveInFlight = true;
+  const wasDisabled = el.formSave.disabled;
+  el.formSave.disabled = true;
+  try {
+    await saveFormNow();
+  } finally {
+    _saveInFlight = false;
+    // closeSheet() already reset the button if the form closed; otherwise
+    // (validation failed, form still open) give it back.
+    if (state.formType !== null) el.formSave.disabled = wasDisabled;
+  }
+}
+
+async function saveFormNow(): Promise<void> {
   // A sheet form can be opened over the detail panel; let any pending/in-flight
   // detail-panel write land first so the form's save (and the detail re-render
   // after it) builds on the latest stored record.
@@ -119,6 +139,9 @@ export async function saveSlotForm(): Promise<void> {
     if (idx >= 0) slots[idx] = { ...slotData, uid: slots[idx].uid }; else slots.push(slotData);
     // Renumber after every mutation so slotNumber always matches array index.
     const numbered = withSlotUids(renumberSlots(slots));
+    const savedSlot = numbered.find(s => s.slotNumber === (idx >= 0 ? idx : numbered.length - 1));
+    const ipError = savedSlot ? validateSlotUniqueIp(rackId, savedSlot, state.cache.assets || []) : null;
+    if (ipError) { showToast(ipError, 'error'); return; }
     try {
       await upsert('assets', { ...rack, slots: numbered });
       await refreshAll();
@@ -149,33 +172,52 @@ export async function savePlantForm(): Promise<void> {
  * or null if the IP is unique. Checks the primary ipAddress field, switchNetworks
  * entries, and networkPorts entries — a device can carry IPs in any of these.
  */
-export function validateUniqueIp(item: Record<string, any>, allAssets: DbRecord[]): string | null {
-  const assignments: Array<{ networkId: string, ipAddress: string }> = [];
-  if (item.ipAddress && item.networkId)
-    assignments.push({ networkId: item.networkId, ipAddress: item.ipAddress });
-  for (const sn of item.switchNetworks || []) {
-    if (sn.ipAddress && sn.networkId)
-      assignments.push({ networkId: sn.networkId, ipAddress: sn.ipAddress });
-  }
-  for (const p of item.networkPorts || []) {
-    if (p.ipAddress && p.networkId)
-      assignments.push({ networkId: p.networkId, ipAddress: p.ipAddress });
-  }
-  for (const { networkId, ipAddress } of assignments) {
-    const conflicts = new Set();
-    for (const a of allAssets) {
-      if (a.id === item.id) continue;
-      if (a.ipAddress === ipAddress && a.networkId === networkId) conflicts.add(a.name);
-      for (const sn of a.switchNetworks || []) {
-        if (sn.ipAddress === ipAddress && sn.networkId === networkId) conflicts.add(a.name);
-      }
-      for (const p of a.networkPorts || []) {
-        if (p.ipAddress === ipAddress && p.networkId === networkId) conflicts.add(a.name);
-      }
+type IpAssignment = { networkId: string, ipAddress: string };
+
+/** The IP assignments an asset or PLC card makes itself: legacy scalar, switch VLANs, network ports. */
+function ownIpAssignments(obj: Record<string, any>): IpAssignment[] {
+  const out: IpAssignment[] = [];
+  if (obj.ipAddress && obj.networkId) out.push({ networkId: obj.networkId, ipAddress: obj.ipAddress });
+  for (const sn of obj.switchNetworks || []) if (sn.ipAddress && sn.networkId) out.push({ networkId: sn.networkId, ipAddress: sn.ipAddress });
+  for (const p of obj.networkPorts || []) if (p.ipAddress && p.networkId) out.push({ networkId: p.networkId, ipAddress: p.ipAddress });
+  return out;
+}
+
+/**
+ * Every IP in use across `allAssets`, including PLC cards' network ports
+ * (previously ignored, so a card and an HMI could share an address).
+ * `skip` excludes the thing being validated: a whole asset, or one card.
+ */
+function ipUsesExcept(allAssets: DbRecord[], skip: { assetId?: string, rackId?: string, slotNumber?: number }): Array<IpAssignment & { owner: string }> {
+  const uses: Array<IpAssignment & { owner: string }> = [];
+  for (const a of allAssets) {
+    if (a.id === skip.assetId) continue;
+    for (const u of ownIpAssignments(a)) uses.push({ ...u, owner: a.name });
+    for (const slot of a.slots || []) {
+      if (a.id === skip.rackId && slot.slotNumber === skip.slotNumber) continue;
+      const owner = `${a.name} Slot ${slot.slotNumber}${slot.name ? ` (${slot.name})` : ''}`;
+      for (const u of ownIpAssignments(slot)) uses.push({ ...u, owner });
     }
-    if (conflicts.size) return `IP ${ipAddress} already used by: ${[...conflicts].join(', ')}`;
+  }
+  return uses;
+}
+
+function ipConflictMessage(mine: IpAssignment[], others: Array<IpAssignment & { owner: string }>): string | null {
+  for (const { networkId, ipAddress } of mine) {
+    const owners = new Set(others.filter(o => o.networkId === networkId && o.ipAddress === ipAddress).map(o => o.owner));
+    if (owners.size) return `IP ${ipAddress} already used by: ${[...owners].join(', ')}`;
   }
   return null;
+}
+
+/** Error string if `item` (an asset) uses an IP already taken on the same network, else null. */
+export function validateUniqueIp(item: Record<string, any>, allAssets: DbRecord[]): string | null {
+  return ipConflictMessage(ownIpAssignments(item), ipUsesExcept(allAssets, { assetId: item.id }));
+}
+
+/** Same check for one PLC card (by its current slotNumber in rack `rackId`). */
+export function validateSlotUniqueIp(rackId: string, slot: Record<string, any>, allAssets: DbRecord[]): string | null {
+  return ipConflictMessage(ownIpAssignments(slot), ipUsesExcept(allAssets, { rackId, slotNumber: slot.slotNumber }));
 }
 
 /**
@@ -413,6 +455,17 @@ export async function cascadePanelAreaToAssets(panelId: string, areaId: string |
   return saved;
 }
 
+/**
+ * Discards whatever the user has open — the detail panel's pending edit and
+ * any open sheet form — without saving. Used right before the whole database
+ * is replaced or cleared, so nothing in flight can write into the new data.
+ */
+function _abandonOpenEdits(): void {
+  resetAutosaveSession();
+  if (state.detailType) _closeDetailImmediate();
+  if (state.formType) closeSheet();
+}
+
 /* ============================================================
    CLEAR ALL DATA
    ============================================================ */
@@ -424,10 +477,11 @@ export async function clearAllData(): Promise<void> {
     { yesLabel: 'Clear All' }
   );
   if (!ok) return;
-  for (const name of ['areas', 'panels', 'power', 'safety', 'networks', 'assets', 'settings'] as const) {
-    await clearStore(name);
-  }
+  _abandonOpenEdits();
+  await replaceStores(['areas', 'panels', 'power', 'safety', 'networks', 'assets', 'settings'], {});
   revokeAllMediaUrls();
+  await loadEditHistory(); // settings were cleared — drop the in-memory undo history too
+  refreshHistoryUi();
   await refreshAll();
   showToast('All data cleared', 'success');
   renderPage();
@@ -763,32 +817,44 @@ export async function processImportFile(file: File): Promise<void> {
     if (choice === 'cancel') return;
 
     if (choice === 'mid') {
+      if (state.detailType) await flushPendingAutosave();
       await mergeJsonImport(payload);
       return;
     }
 
+    // Build the full replacement first; nothing is touched until it's ready.
     const allStores = ['areas', 'panels', 'power', 'safety', 'networks', 'assets', 'settings'] as const;
-    for (const name of allStores) {
-      await clearStore(name);
-    }
+    const replacement: Partial<Record<typeof allStores[number], DbRecord[]>> = {};
+    let skipped = 0;
     for (const name of allStores) {
       const items = payload.data[name];
       if (!Array.isArray(items)) continue;
+      replacement[name] = [];
       for (const item of items) {
         try {
           // Checklist items embed blobs in their value array; deserialize them specifically.
           const toStore = (name === 'settings' && item.id === 'checklistItems')
             ? { ...item, value: (item.value || []).map(_deserializeEntityMedia) }
             : _deserializeEntityMedia(item);
-          await upsert(name, toStore);
+          replacement[name].push(toStore);
         } catch (e) {
+          skipped++;
           console.warn(`JSON import: skipped ${name} item ${item?.id}:`, e);
         }
       }
     }
 
+    // The user chose to replace everything: abandon open edits (an edit pending
+    // in the detail panel would otherwise autosave over the imported data), then
+    // swap all stores in one transaction — all of it lands, or none of it.
+    _abandonOpenEdits();
+    const result = await replaceStores([...allStores], replacement);
+    skipped += result.skipped;
+    await loadEditHistory(); // the undo history now comes from the imported settings
+    refreshHistoryUi();
+
     await refreshAll();
-    showToast('Data imported successfully', 'success');
+    showToast(skipped ? `Data imported (${skipped} record${skipped > 1 ? 's' : ''} skipped)` : 'Data imported successfully', 'success');
     renderPage();
   } catch (err) {
     console.error('Import failed:', err);

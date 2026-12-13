@@ -57,34 +57,44 @@ export async function getById(name: StoreName, id: string): Promise<DbRecord | n
 }
 
 /**
+ * Runs `work` against a fresh read-write transaction on `stores` and resolves
+ * only when the transaction COMMITS — not when an individual request
+ * succeeds. A request can succeed and its transaction still abort afterwards
+ * (e.g. storage quota exceeded at commit); resolving early reported those
+ * lost writes as saved. Rejects on error or abort.
+ */
+function writeTx<T>(stores: StoreName | StoreName[], work: (t: IDBTransaction) => T): Promise<T> {
+  return new Promise((res, rej) => {
+    let result: T;
+    let t: IDBTransaction;
+    try {
+      t = (_db as IDBDatabase).transaction(stores, 'readwrite');
+      result = work(t);
+    } catch (err) { rej(err); return; }
+    t.oncomplete = () => res(result);
+    t.onerror    = () => rej(t.error);
+    t.onabort    = () => rej(t.error ?? new DOMException('Transaction aborted', 'AbortError'));
+  });
+}
+
+/**
  * Inserts or replaces a record. Auto-assigns `id` (if missing) and
  * `createdAt`/`updatedAt` timestamps; mutates and returns the same object.
+ * Resolves once the write has committed.
  */
 export async function upsert(name: StoreName, item: DbRecord): Promise<DbRecord> {
-  return new Promise((res, rej) => {
-    if (!item.id)        item.id        = crypto.randomUUID();
-    if (!item.createdAt) item.createdAt = new Date().toISOString();
-    item.updatedAt = new Date().toISOString();
-    const req = tx(name, 'readwrite').put(item);
-    req.onsuccess = () => res(item);
-    req.onerror   = () => rej(req.error);
-  });
+  if (!item.id)        item.id        = crypto.randomUUID();
+  if (!item.createdAt) item.createdAt = new Date().toISOString();
+  item.updatedAt = new Date().toISOString();
+  return writeTx(name, t => { t.objectStore(name).put(item); return item; });
 }
 
 export async function remove(name: StoreName, id: string): Promise<void> {
-  return new Promise((res, rej) => {
-    const req = tx(name, 'readwrite').delete(id);
-    req.onsuccess = () => res();
-    req.onerror   = () => rej(req.error);
-  });
+  return writeTx(name, t => { t.objectStore(name).delete(id); });
 }
 
 export async function clearStore(name: StoreName): Promise<void> {
-  return new Promise((res, rej) => {
-    const req = tx(name, 'readwrite').clear();
-    req.onsuccess = () => res();
-    req.onerror   = () => rej(req.error);
-  });
+  return writeTx(name, t => { t.objectStore(name).clear(); });
 }
 
 export async function getSetting(key: string): Promise<any> {
@@ -93,9 +103,36 @@ export async function getSetting(key: string): Promise<any> {
 }
 
 export async function setSetting(key: string, value: any): Promise<void> {
-  return new Promise((res, rej) => {
-    const req = tx('settings', 'readwrite').put({ id: key, value });
-    req.onsuccess = () => res();
-    req.onerror   = () => rej(req.error);
+  return writeTx('settings', t => { t.objectStore('settings').put({ id: key, value }); });
+}
+
+/**
+ * Atomically replaces the contents of `stores` with `data`: every store is
+ * cleared and refilled in ONE transaction, so either the whole replacement
+ * commits or nothing changes (a failure part-way leaves the existing data
+ * intact). Records missing an id get one; createdAt is kept if present.
+ * A record IndexedDB rejects (e.g. not storable) is skipped and counted
+ * rather than aborting the whole replace. Resolves with the skipped count.
+ */
+export async function replaceStores(stores: StoreName[], data: Partial<Record<StoreName, DbRecord[]>>): Promise<{ skipped: number }> {
+  let skipped = 0;
+  const now = new Date().toISOString();
+  await writeTx(stores, t => {
+    for (const name of stores) {
+      const store = t.objectStore(name);
+      store.clear();
+      for (const rec of data[name] || []) {
+        const item = { ...rec, id: rec.id || crypto.randomUUID(), createdAt: rec.createdAt || now, updatedAt: rec.updatedAt || now };
+        try {
+          const req = store.put(item);
+          // preventDefault keeps one bad record from aborting the transaction.
+          req.onerror = e => { e.preventDefault(); e.stopPropagation(); skipped++; console.warn(`replaceStores: skipped ${name} ${item.id}:`, req.error); };
+        } catch (err) {
+          skipped++;
+          console.warn(`replaceStores: skipped ${name} ${item.id}:`, err);
+        }
+      }
+    }
   });
+  return { skipped };
 }

@@ -204,7 +204,10 @@
           // the still-in-flight activation.
           var refreshing = false;
           navigator.serviceWorker.addEventListener('controllerchange', function () {
-            if (refreshing) return;
+            // No controller before means this is a first install claiming the
+            // page (sw.js's clients.claim()), not a consented update — reloading
+            // then would throw away whatever the user just started typing.
+            if (refreshing || !hadController) return;
             refreshing = true;
             window.location.reload();
           });

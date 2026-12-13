@@ -9,7 +9,7 @@ import { ASSET_CLASS_NETWORK_PORTS, ASSIGN_STORE_MAP, CARD_TYPE_IO_TYPES, CARD_T
 import { confirm, el, refreshAll, showToast, state } from '../state.js';
 import { attachFieldEmptyToggle, buildDetailCompletenessHtml, buildEnumOptions, buildLegacyNetworkPortRow, buildRefOptions, debounce, entityIcon, esc, formatNetworkPortLabels, freshenMediaItems, getCardThumbSrc, getEffectiveFields, getEntityNetworkPorts, isSwitchAsset, itemTables, normalizeMediaItems, renumberSlots, resolveFieldOptions, resolveRefName, revokeBlobUrlsInContainer, sortByName } from '../utils.js';
 import { IO_SIGNAL_OPTS, IO_WIRING_OPTS, renderItemTableDetail, renderMediaGallery, renderMediaSlot, renderNetworkPortsTableDetail, renderPowerBusTableDetail, renderSwitchNetworksTableDetail, renderSwitchPortsTableDetail } from './tables.js';
-import { cascadePanelAreaToAssets, deleteItem, duplicateItem, validateRequiredFields, validateUniqueIp, validateUniqueName } from '../operations.js';
+import { cascadePanelAreaToAssets, deleteItem, duplicateItem, validateRequiredFields, validateSlotUniqueIp, validateUniqueIp, validateUniqueName } from '../operations.js';
 import { cardHTML, closeDetail, openAssignOrCreate, openDetail, openSheet, openSlotDetail, openSlotForm, refreshHistoryUi } from '../app.js';
 /* ============================================================
    DETAIL VIEW RENDERERS
@@ -1636,6 +1636,14 @@ async function autosaveTickJob(): Promise<DetailValidationResult> {
     const beforeSlot = rack.slots?.find((s: any) => s.slotNumber === slotNumber);
     const built = buildSlotDetailItem(rack, slotNumber as number);
     if (!built) return done(gen);
+    // Same IP-uniqueness rule as every other asset (previously cards skipped it).
+    const ipError = validateSlotUniqueIp(id, built.updatedSlot, state.cache.assets || []);
+    clearAllFieldInvalidMarks();
+    if (ipError) {
+      const result: DetailValidationResult = { ok: false, kind: 'conflict', field: null, message: ipError };
+      applyValidationUiFeedback(result);
+      return result; // Nothing written — state.hasPendingAutosave stays true.
+    }
     const saved = await upsert('assets', { ...rack, slots: built.slots });
     patchCacheRecord('assets', saved);
     if (beforeSlot) {

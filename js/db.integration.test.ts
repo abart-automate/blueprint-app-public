@@ -10,7 +10,8 @@ import { describe, it, expect, beforeEach } from 'vitest';
  * on it.
  */
 const { resetDb, fakeImageBlob } = await import('./test/idb-setup.js');
-const { upsert, getById, getAll, getSetting, setSetting, remove } = await import('./db.js');
+const { upsert, getById, getAll, getSetting, setSetting, remove, replaceStores } = await import('./db.js');
+const { validateSlotUniqueIp, validateUniqueIp } = await import('./operations.js');
 const { state, refreshAll } = await import('./state.js');
 const { persistDetailItem, persistDetailMedia } = await import('./renderers/detail.js');
 
@@ -75,5 +76,85 @@ describe('detail-panel persistence against fake-indexeddb', () => {
     expect(stored?.notes).toBe('keep me');
     expect(stored?.images).toHaveLength(1);
     expect(stored?.images[0].mimeType).toBe('image/png');
+  });
+});
+
+/**
+ * Makes the next transaction that puts into `store` abort right after its put
+ * request has already succeeded — what a commit-time failure (e.g. storage
+ * quota exceeded) looks like to the app.
+ */
+function abortAfterNextPut(store: string): () => void {
+  const proto = (globalThis as any).IDBObjectStore.prototype;
+  const original = proto.put;
+  let armed = true;
+  proto.put = function (this: IDBObjectStore, ...args: any[]) {
+    const req: IDBRequest = original.apply(this, args);
+    if (armed && this.name === store) {
+      armed = false;
+      const t = this.transaction;
+      req.addEventListener('success', () => t.abort());
+    }
+    return req;
+  };
+  return () => { proto.put = original; };
+}
+
+describe('writes report failure when the transaction does not commit (#13)', () => {
+  it('upsert rejects if its transaction aborts after the put succeeded', async () => {
+    const restore = abortAfterNextPut('areas');
+    try {
+      await expect(upsert('areas', { id: 'a1', name: 'Never saved' })).rejects.toBeTruthy();
+    } finally { restore(); }
+    expect(await getById('areas', 'a1')).toBeNull();
+  });
+
+  it('setSetting rejects the same way', async () => {
+    const restore = abortAfterNextPut('settings');
+    try {
+      await expect(setSetting('editHistory', [1])).rejects.toBeTruthy();
+    } finally { restore(); }
+  });
+});
+
+describe('replaceStores is all-or-nothing (#11)', () => {
+  it('replaces every listed store in one go', async () => {
+    await upsert('areas', { id: 'old', name: 'Old Area' });
+    await upsert('panels', { id: 'oldp', name: 'Old Panel' });
+    await replaceStores(['areas', 'panels'], { areas: [{ id: 'new', name: 'New Area' }] });
+    expect((await getAll('areas')).map(a => a.id)).toEqual(['new']);
+    expect(await getAll('panels')).toEqual([]);
+  });
+
+  it('leaves existing data untouched if the replacement fails part-way', async () => {
+    await upsert('areas', { id: 'old', name: 'Old Area' });
+    const restore = abortAfterNextPut('panels'); // fails after areas were already cleared + refilled
+    try {
+      await expect(replaceStores(['areas', 'panels'], {
+        areas:  [{ id: 'new', name: 'New Area' }],
+        panels: [{ id: 'p', name: 'New Panel' }],
+      })).rejects.toBeTruthy();
+    } finally { restore(); }
+    expect((await getAll('areas')).map(a => a.name)).toEqual(['Old Area']);
+  });
+});
+
+describe('IP uniqueness includes PLC card ports (#8)', () => {
+  const net = 'net-1';
+  const hmi  = { id: 'hmi', name: 'Test HMI', networkPorts: [{ networkId: net, ipAddress: '192.0.2.10' }] };
+  const rack = { id: 'rack', name: 'Test Rack', slots: [
+    { slotNumber: 0, name: 'CPU', networkPorts: [{ networkId: net, ipAddress: '192.0.2.20' }] },
+  ] };
+
+  it('flags an asset reusing a card\'s IP, and a card reusing an asset\'s', () => {
+    expect(validateUniqueIp({ id: 'x', networkPorts: [{ networkId: net, ipAddress: '192.0.2.20' }] }, [hmi, rack]))
+      .toBe('IP 192.0.2.20 already used by: Test Rack Slot 0 (CPU)');
+    expect(validateSlotUniqueIp('rack', { slotNumber: 0, networkPorts: [{ networkId: net, ipAddress: '192.0.2.10' }] }, [hmi, rack]))
+      .toBe('IP 192.0.2.10 already used by: Test HMI');
+  });
+
+  it('does not flag a card against its own stored copy, or the same IP on another network', () => {
+    expect(validateSlotUniqueIp('rack', rack.slots[0], [hmi, rack])).toBeNull();
+    expect(validateUniqueIp({ id: 'x', networkPorts: [{ networkId: 'other', ipAddress: '192.0.2.20' }] }, [hmi, rack])).toBeNull();
   });
 });
