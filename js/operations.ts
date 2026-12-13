@@ -6,7 +6,7 @@ import { clearStore, getAll, getById, getSetting, remove, setSetting, upsert } f
 import { ASSET_CLASS_NETWORK_PORTS, CARD_TYPE_IO_TYPES, CARD_TYPE_NET_TYPES, CARD_TYPE_TERMINAL_TYPES, ENTITY, FORM_TYPE, PLC_CARD_TYPE_FIELDS } from './entity-config.js';
 import { $, confirm, confirmThreeWay, promptInput, refreshAll, showToast, state } from './state.js';
 import { assertNever, base64ToMediaItem, freshenMediaItems, getEffectiveFields, isSwitchAsset, itemTables, renumberSlots, revokeAllMediaUrls } from './utils.js';
-import { renderDetail } from './renderers/detail.js';
+import { flushPendingAutosave, renderDetail } from './renderers/detail.js';
 import { savePartsLibForm } from './parts-library.js';
 import { closeDetail, closeSheet, openDetail, renderPage } from './app.js';
 import { exportExcel, exportToZip } from './export.js';
@@ -34,6 +34,10 @@ export const _getChildren = (type: EntityType): EntityConfig['getChildren'] => E
  * Dispatcher: routes to the appropriate save handler based on state.formType.
  */
 export async function saveForm(): Promise<void> {
+  // A sheet form can be opened over the detail panel; let any pending/in-flight
+  // detail-panel write land first so the form's save (and the detail re-render
+  // after it) builds on the latest stored record.
+  if (state.detailType) await flushPendingAutosave();
   const type = state.formType;
   if (type === null) return saveEntityForm(); // formType is always set while a form is open; matches prior if-chain's fallthrough
   switch (type) {

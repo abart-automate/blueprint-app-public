@@ -22,6 +22,13 @@ import { cardHTML, closeDetail, openAssignOrCreate, openDetail, openSheet, openS
 
 // preserveScroll: re-renders in place after a slot edit; saves/restores scroll to avoid jump.
 export async function renderDetail({ preserveScroll = false }: { preserveScroll?: boolean } = {}): Promise<void> {
+  // Never let a re-render silently drop a valid edit: save whatever is pending
+  // (and wait for in-flight writes) before the render resets the edit buffers.
+  // (An edit failing validation is still discarded here, as before — paths that
+  // can stop and ask use flushOrBlockPendingAutosave() first instead.) The
+  // pending edit is bound to its own record, so this is safe even if
+  // state.detailType/detailId already point somewhere new.
+  await flushPendingAutosave();
   const { detailType: type, detailId: id } = state;
   if (!type || !id) return;
   // Scroll lives on the inner .det-panel-scroll container, not el.detail itself.
@@ -821,10 +828,7 @@ export async function renderEntityDetail(savedScroll: number): Promise<void> {
       const slot = rack.slots?.[slotNum];
       const ok = await confirm('Delete slot?', `Remove "${slot?.name || 'card'}" from Slot ${slotNum}? This cannot be undone.`, { yesLabel: 'Delete' });
       if (!ok) return;
-      const slots = renumberSlots((rack.slots || []).filter((_: any, i: number) => i !== slotNum));
-      await upsert('assets', { ...rack, slots });
-      await refreshAll();
-      renderDetail({ preserveScroll: true });
+      await mutateRackSlots(rackId as string, slots => slots.filter((_: any, i: number) => i !== slotNum));
     });
   });
 
@@ -837,11 +841,11 @@ export async function renderEntityDetail(savedScroll: number): Promise<void> {
       const idx     = Number(btn.dataset.slotNum);
       const rack    = state.refs.assets?.[rackId as string];
       if (!rack || idx <= 0) return;
-      const slots = [...(rack.slots || [])];
-      [slots[idx - 1], slots[idx]] = [slots[idx], slots[idx - 1]];
-      await upsert('assets', { ...rack, slots: renumberSlots(slots) });
-      await refreshAll();
-      renderDetail({ preserveScroll: true });
+      await mutateRackSlots(rackId as string, slots => {
+        if (idx >= slots.length) return null;
+        [slots[idx - 1], slots[idx]] = [slots[idx], slots[idx - 1]];
+        return slots;
+      });
     });
   });
 
@@ -854,11 +858,11 @@ export async function renderEntityDetail(savedScroll: number): Promise<void> {
       const idx     = Number(btn.dataset.slotNum);
       const rack    = state.refs.assets?.[rackId as string];
       if (!rack || idx >= (rack.slots?.length ?? 0) - 1) return;
-      const slots = [...(rack.slots || [])];
-      [slots[idx], slots[idx + 1]] = [slots[idx + 1], slots[idx]];
-      await upsert('assets', { ...rack, slots: renumberSlots(slots) });
-      await refreshAll();
-      renderDetail({ preserveScroll: true });
+      await mutateRackSlots(rackId as string, slots => {
+        if (idx >= slots.length - 1) return null;
+        [slots[idx], slots[idx + 1]] = [slots[idx + 1], slots[idx]];
+        return slots;
+      });
     });
   });
 
@@ -870,21 +874,19 @@ export async function renderEntityDetail(savedScroll: number): Promise<void> {
       e.stopPropagation();
       const rackId  = btn.dataset.rackId;
       const idx     = Number(btn.dataset.slotNum);
-      const rack    = state.refs.assets?.[rackId as string];
-      const src     = rack?.slots?.[idx];
-      if (!src) return;
-      const copy = {
-        ...src,
-        ioPoints:       (src.ioPoints       || []).map((p: any) => ({ ...p })),
-        powerBus:       (src.powerBus       || []).map((b: any) => ({ ...b, wiring: (b.wiring || []).map((w: any) => ({ ...w })) })),
-        terminalWiring: (src.terminalWiring || []).map((t: any) => ({ ...t })),
-        // Network port assignments are specific to one physical card — clear them on copy.
-        networkPorts:   [],
-      };
-      const slots = renumberSlots([...(rack.slots || []), copy]);
-      await upsert('assets', { ...rack, slots });
-      await refreshAll();
-      renderDetail({ preserveScroll: true });
+      await mutateRackSlots(rackId as string, slots => {
+        const src = slots[idx];
+        if (!src) return null;
+        const copy = {
+          ...src,
+          ioPoints:       (src.ioPoints       || []).map((p: any) => ({ ...p })),
+          powerBus:       (src.powerBus       || []).map((b: any) => ({ ...b, wiring: (b.wiring || []).map((w: any) => ({ ...w })) })),
+          terminalWiring: (src.terminalWiring || []).map((t: any) => ({ ...t })),
+          // Network port assignments are specific to one physical card — clear them on copy.
+          networkPorts:   [],
+        };
+        return [...slots, copy];
+      });
     });
   });
 
@@ -963,15 +965,16 @@ export async function renderEntityDetail(savedScroll: number): Promise<void> {
         srcRow.classList.remove('rack-slot-dragging');
 
         if (currentDropIdx !== draggedIdx) {
-          const slots  = [...(rack as any).slots];
-          const [moved] = slots.splice(draggedIdx, 1);
-          // computeDropIdx already adjusts for the index shift caused by removing the
-          // dragged element (returns after-1 when dropping past the original position),
-          // so insertAt is always the final currentDropIdx with no additional offset needed.
-          slots.splice(currentDropIdx, 0, moved);
-          await upsert('assets', { ...rack, slots: renumberSlots(slots) });
-          await refreshAll();
-          renderDetail({ preserveScroll: true });
+          const dropIdx = currentDropIdx;
+          await mutateRackSlots(rackId as string, slots => {
+            if (draggedIdx >= slots.length) return null;
+            const [moved] = slots.splice(draggedIdx, 1);
+            // computeDropIdx already adjusts for the index shift caused by removing the
+            // dragged element (returns after-1 when dropping past the original position),
+            // so insertAt is always the final dropIdx with no additional offset needed.
+            slots.splice(dropIdx, 0, moved);
+            return slots;
+          });
         }
       }
 
@@ -1289,29 +1292,44 @@ export function buildSlotDetailItem(rack: DbRecord, slotNumber: number): { updat
  * Re-normalizes state.detailImages/detailNamedPhotos from the freshened,
  * saved result so a later add doesn't re-freshen already-fresh blobs.
  */
-export async function persistDetailMedia(type: EntityType, id: string): Promise<void> {
-  const item = await getById(type, id);
-  if (!item) return;
-  const cfg = ENTITY[type];
+export function persistDetailMedia(type: EntityType, id: string): Promise<void> {
+  return enqueueDetailWrite(async () => {
+    const session = _sessionId;
+    const item = await getById(type, id);
+    if (!item || session !== _sessionId) return;
+    const cfg = ENTITY[type];
 
-  const updatedItem: DbRecord = { ...item };
-  updatedItem.images = await freshenMediaItems(state.detailImages);
-  if (cfg.requiredPhotoSlots) {
-    const freshNamedPhotos: Record<string, NormalizedMediaItem[]> = {};
-    for (const [slotKey, items] of Object.entries(state.detailNamedPhotos)) {
-      freshNamedPhotos[slotKey] = await freshenMediaItems(items);
-    }
-    updatedItem.namedPhotos = freshNamedPhotos;
-  }
+    // Snapshot what this job writes. A later add/remove mutates the live arrays;
+    // that change gets its own queued job, so this one must not clobber it below.
+    const imagesSnap = [...state.detailImages];
+    const namedSnap: Record<string, NormalizedMediaItem[]> = Object.fromEntries(
+      Object.entries(state.detailNamedPhotos).map(([k, v]) => [k, [...v]])
+    );
 
-  const saved = await persistDetailItem(type, updatedItem);
-  state.detailImages = normalizeMediaItems(saved.images);
-  if (cfg.requiredPhotoSlots) {
-    state.detailNamedPhotos = {};
-    for (const slotKey of cfg.requiredPhotoSlots) {
-      state.detailNamedPhotos[slotKey] = normalizeMediaItems(saved.namedPhotos?.[slotKey]);
+    const updatedItem: DbRecord = { ...item };
+    updatedItem.images = await freshenMediaItems(imagesSnap);
+    if (cfg.requiredPhotoSlots) {
+      const freshNamedPhotos: Record<string, NormalizedMediaItem[]> = {};
+      for (const [slotKey, items] of Object.entries(namedSnap)) {
+        freshNamedPhotos[slotKey] = await freshenMediaItems(items);
+      }
+      updatedItem.namedPhotos = freshNamedPhotos;
     }
-  }
+
+    const saved = await persistDetailItem(type, updatedItem);
+
+    // Swap in the freshened items only if the panel still shows exactly what was saved.
+    if (session !== _sessionId) return;
+    const same = (a: unknown[], b: unknown[]) => a.length === b.length && a.every((x, i) => x === b[i]);
+    if (same(state.detailImages, imagesSnap)) state.detailImages = normalizeMediaItems(saved.images);
+    if (cfg.requiredPhotoSlots) {
+      for (const slotKey of cfg.requiredPhotoSlots) {
+        if (same(state.detailNamedPhotos[slotKey] || [], namedSnap[slotKey] || [])) {
+          state.detailNamedPhotos[slotKey] = normalizeMediaItems(saved.namedPhotos?.[slotKey]);
+        }
+      }
+    }
+  });
 }
 
 /* ---- Field-invalid UI feedback (Risk 2/3's mitigation) ---- */
@@ -1501,41 +1519,125 @@ function pushEditHistoryEntries(
   refreshHistoryUi();
 }
 
+/* ---- PLC rack slot mutations ---- */
+
+/**
+ * Applies a slot-list change (reorder/delete/duplicate) to a rack: first saves
+ * any pending field edit, then — inside the write queue — re-reads the rack
+ * fresh, applies `mutate` to a copy of its slots, renumbers and persists.
+ * `mutate` returns null to abort (e.g. the index no longer exists).
+ * Re-renders the panel afterwards.
+ */
+async function mutateRackSlots(rackId: string, mutate: (slots: any[]) => any[] | null): Promise<void> {
+  const flushed = await flushPendingAutosave();
+  if (!flushed.ok) { showToast('Fix the highlighted field first', 'error'); return; }
+  try {
+    await enqueueDetailWrite(async () => {
+      const rack = await getById('assets', rackId);
+      if (!rack) return;
+      const next = mutate([...(rack.slots || [])]);
+      if (!next) return;
+      const saved = await upsert('assets', { ...rack, slots: renumberSlots(next) });
+      patchCacheRecord('assets', saved);
+    });
+  } catch (err) {
+    showToast('Failed to update slots', 'error');
+    console.error('[mutateRackSlots]', err);
+  }
+  await renderDetail({ preserveScroll: true });
+}
+
+/* ---- Serialized write queue ---- */
+
+/**
+ * Every write to the record open in the detail panel goes through this one
+ * FIFO queue: autosave ticks, immediate media saves, PLC slot operations and
+ * undo. Before it existed these ran as independent async paths that each did
+ * read → (await) → write, so two of them interleaving could overwrite each
+ * other's changes (a field edit lost to a photo save, a slot reorder written
+ * from a pre-autosave copy, two ticks both recording the same undo entry).
+ * Each queued job reads the record fresh from IndexedDB when it runs.
+ *
+ * A queued job must never await renderDetail()/flushPendingAutosave() itself
+ * (both wait on this queue — that would deadlock); do those after the job.
+ */
+let _writeChain: Promise<unknown> = Promise.resolve();
+
+export function enqueueDetailWrite<T>(job: () => Promise<T>): Promise<T> {
+  const run = _writeChain.then(job, job);
+  _writeChain = run.catch(err => { console.error('[detail write]', err); });
+  return run;
+}
+
+/** Resolves once every write queued so far has finished. */
+export function detailWritesIdle(): Promise<void> {
+  return _writeChain.then(() => undefined);
+}
+
+/**
+ * Bumped by every edit (armAutosave). A tick records the value it built its
+ * record from; if an edit arrived while it was writing, the tick leaves
+ * hasPendingAutosave set (the newer edit's debounce is already armed) instead
+ * of wrongly reporting everything saved.
+ */
+let _editGeneration = 0;
+
+/**
+ * Bumped whenever the detail edit buffers are reset for a different/reloaded
+ * record (resetAutosaveSession). Async work started under an older session
+ * must not read or overwrite the new session's state.detail* buffers.
+ */
+let _sessionId = 0;
+
+/**
+ * The record the pending edit belongs to, captured when the edit was made —
+ * not read from state.detailType/detailId at tick time, which may already
+ * point at a different record (e.g. closeDetail popped the stack).
+ */
+let _pendingTarget: { type: FormType, id: string, slotNumber: number | null } | null = null;
+
 /* ---- Debounced autosave tick ---- */
 
 /**
- * Rebuilds + validates + (if valid) persists the currently-open detail
- * panel's pending edit. Used both as the debounced tick's target and,
- * directly, by flushOrBlockPendingAutosave() when navigating away.
- * Does not re-render the panel or call refreshAll() — see Risk 4.
+ * Rebuilds + validates + (if valid) persists the pending detail-panel edit.
+ * Always runs inside the write queue (see runAutosaveTick). Does not
+ * re-render the panel or call refreshAll() — see Risk 4.
  */
-async function runAutosaveTick(): Promise<DetailValidationResult> {
-  const type = state.detailType;
-  const id   = state.detailId;
-  if (!type || !id) { state.hasPendingAutosave = false; return { ok: true }; }
+async function autosaveTickJob(): Promise<DetailValidationResult> {
+  // An earlier queued tick may already have saved everything.
+  if (!state.hasPendingAutosave || !_pendingTarget) { state.hasPendingAutosave = false; return { ok: true }; }
+  const { type, id, slotNumber } = _pendingTarget;
+  const session = _sessionId;
+  const done = (gen: number): DetailValidationResult => {
+    // Only clear "pending" if no newer edit arrived while this tick was writing.
+    if (session === _sessionId && gen === _editGeneration) { state.hasPendingAutosave = false; _pendingTarget = null; }
+    return { ok: true };
+  };
 
   if (type === FORM_TYPE.PLC_SLOT) {
     const rack = await getById('assets', id);
-    if (!rack) { state.hasPendingAutosave = false; return { ok: true }; }
-    const slotNumber = state.detailSlotNumber as number;
-    const beforeSlot  = rack.slots?.find((s: any) => s.slotNumber === slotNumber);
-    const built = buildSlotDetailItem(rack, slotNumber);
-    if (!built) { state.hasPendingAutosave = false; return { ok: true }; }
+    if (session !== _sessionId) return { ok: true };
+    if (!rack) return done(_editGeneration);
+    const gen = _editGeneration;
+    const beforeSlot = rack.slots?.find((s: any) => s.slotNumber === slotNumber);
+    const built = buildSlotDetailItem(rack, slotNumber as number);
+    if (!built) return done(gen);
     const saved = await upsert('assets', { ...rack, slots: built.slots });
     patchCacheRecord('assets', saved);
     if (beforeSlot) {
-      const diffs      = diffSlotEditableKeys(beforeSlot, built.updatedSlot);
+      const diffs       = diffSlotEditableKeys(beforeSlot, built.updatedSlot);
       const recordLabel = `${rack.name || 'PLC Rack'} — Slot ${slotNumber}${built.updatedSlot.name ? ` (${built.updatedSlot.name})` : ''}`;
-      pushEditHistoryEntries(type, id, recordLabel, diffs, f => resolveSlotFieldLabel(built.updatedSlot, f), slotNumber);
+      pushEditHistoryEntries(type, id, recordLabel, diffs, f => resolveSlotFieldLabel(built.updatedSlot, f), slotNumber as number);
     }
-    state.hasPendingAutosave = false;
-    return { ok: true };
+    return done(gen);
   }
 
   const entityType = type as EntityType;
   const item = await getById(entityType, id);
-  if (!item) { state.hasPendingAutosave = false; return { ok: true }; }
+  if (session !== _sessionId) return { ok: true };
+  if (!item) return done(_editGeneration);
 
+  const gen    = _editGeneration;
   const built  = buildDetailItem(entityType, item);
   const result = validateDetailItem(entityType, built);
   clearAllFieldInvalidMarks();
@@ -1548,14 +1650,22 @@ async function runAutosaveTick(): Promise<DetailValidationResult> {
   await persistDetailItem(entityType, built);
   const recordLabel = built.name || item.name || ENTITY[entityType].label;
   pushEditHistoryEntries(type, id, recordLabel, diffs, f => resolveEntityFieldLabel(entityType, built, f));
-  state.hasPendingAutosave = false;
-  return { ok: true };
+  return done(gen);
+}
+
+/** Queues one autosave tick behind any write already in flight. */
+function runAutosaveTick(): Promise<DetailValidationResult> {
+  return enqueueDetailWrite(autosaveTickJob);
 }
 
 const scheduleAutosave = debounce(() => { void runAutosaveTick(); }, 1100);
 
 /** Called by every field/table edit handler wired above. */
 function armAutosave(): void {
+  _editGeneration++;
+  if (state.detailType && state.detailId) {
+    _pendingTarget = { type: state.detailType, id: state.detailId, slotNumber: state.detailSlotNumber };
+  }
   state.hasPendingAutosave = true;
   scheduleAutosave();
 }
@@ -1563,27 +1673,38 @@ function armAutosave(): void {
 /**
  * Cancels any pending autosave timer and clears session-scoped autosave
  * state. Called whenever the detail panel's edit buffers are reset (panel
- * opened, re-rendered from a fresh record, or closed) so a stale timer from
- * a previous record can never fire against the wrong one.
+ * opened, re-rendered from a fresh record, or closed) — by then the pending
+ * edit has already been flushed (renderDetail and every navigation path
+ * flush first), so this only discards an edit the user chose to discard.
  */
 export function resetAutosaveSession(): void {
   scheduleAutosave.cancel();
   state.hasPendingAutosave = false;
+  _pendingTarget = null;
+  _sessionId++;
 }
 
 /**
- * Called by closeDetail()/navigate() (js/app.js) before leaving the detail
- * panel. If nothing is pending, resolves immediately. If a pending edit is
- * currently valid, flushes it synchronously and proceeds with no dialog. If
- * it's currently invalid, shows the narrow 2-option "Fix it / Discard this
- * edit" dialog (Risk 2's mitigation) and returns false (stay) unless the
- * user chooses to discard.
+ * Saves the pending edit now (skipping the rest of the debounce) and waits
+ * for every queued write to finish. Returns the validation result — a
+ * failed result means the edit is still pending and unsaved.
+ */
+export async function flushPendingAutosave(): Promise<DetailValidationResult> {
+  if (!state.hasPendingAutosave) { await detailWritesIdle(); return { ok: true }; }
+  scheduleAutosave.cancel();
+  return runAutosaveTick();
+}
+
+/**
+ * Called by closeDetail()/navigate()/openDetail()/openSlotDetail() (js/app.js)
+ * before leaving the current detail record. If nothing is pending, waits for
+ * in-flight writes and resolves. If a pending edit is valid, flushes it with
+ * no dialog. If it's invalid, shows the narrow "Fix it / Discard this edit"
+ * dialog (Risk 2's mitigation) and returns false (stay) unless the user
+ * chooses to discard.
  */
 export async function flushOrBlockPendingAutosave(): Promise<boolean> {
-  if (!state.hasPendingAutosave) return true;
-  scheduleAutosave.cancel();
-
-  const result = await runAutosaveTick();
+  const result = await flushPendingAutosave();
   if (result.ok) return true;
 
   const discard = await confirm(
@@ -1592,7 +1713,7 @@ export async function flushOrBlockPendingAutosave(): Promise<boolean> {
     { yesLabel: 'Discard this edit', noLabel: 'Fix it', yesClass: 'btn-danger' }
   );
   if (discard) {
-    state.hasPendingAutosave = false;
+    resetAutosaveSession();
     clearAllFieldInvalidMarks();
     await renderDetail();
     return true;

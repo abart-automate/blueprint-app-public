@@ -8,7 +8,7 @@ import { $, el, loadCache, refreshAll, showToast, state } from './state.js';
 import { base64ToMediaItem, buildLegacyNetworkPortRow, calcAreaCompleteness, calcChecklistAutoItems, calcCompleteness, calcPanelDevicesCompleteness, completenessColor, entityIcon, esc, formatNetworkPortLabels, formatRelativeTime, getCardThumbSrc, getEntityNetworkPorts, getLayoutMode, markFormMediaStart, resolveRefName, revokeAllMediaUrls, revokeBlobUrlsInContainer, revokeFormMediaUrls, sortByName } from './utils.js';
 import { renderMediaGallery } from './renderers/tables.js';
 import { renderForm } from './renderers/form.js';
-import { flushOrBlockPendingAutosave, renderDetail, resetAutosaveSession } from './renderers/detail.js';
+import { enqueueDetailWrite, flushOrBlockPendingAutosave, flushPendingAutosave, renderDetail, resetAutosaveSession } from './renderers/detail.js';
 import { clearAllData, deleteItem, importData, showExportOptions } from './operations.js';
 import { renderPartsLibraryPage } from './parts-library.js';
 /* ============================================================
@@ -200,9 +200,13 @@ export function initDetailResizeHandle(): void {
  * Mobile/tablet: animates the overlay panel in from the right (unchanged).
  * Desktop:       the pane is permanently visible; we just update its content.
  */
-export function openDetail(type: EntityType, id: string): void {
+export async function openDetail(type: EntityType, id: string): Promise<void> {
   const wasOpen = !!(state.detailType && state.detailId);
   if (wasOpen) {
+    /* Save the current record's pending edit first (or stop, if it's invalid and
+       the user chooses to fix it) — resetting the edit state below used to
+       silently cancel an edit made within the autosave debounce. */
+    if (!(await flushOrBlockPendingAutosave())) return;
     state.detailStack.push({ type: state.detailType, id: state.detailId });
     /* Reset edit state when drilling into a child so the parent's changes
        don't linger and trigger a false unsaved-changes prompt on the way back. */
@@ -377,9 +381,11 @@ export function openSlotForm(rackId: string, slotNumber: number): void {
   requestAnimationFrame(() => requestAnimationFrame(() => el.sheet.classList.add('open')));
 }
 
-export function openSlotDetail(rackId: string, slotNumber: number): void {
+export async function openSlotDetail(rackId: string, slotNumber: number): Promise<void> {
   const wasOpen = !!state.detailType;
   if (wasOpen) {
+    // Same as openDetail(): save (or block on) the rack's pending edit first.
+    if (!(await flushOrBlockPendingAutosave())) return;
     state.detailStack.push({ type: state.detailType, id: state.detailId, slotNumber: state.detailSlotNumber });
     _clearDetailEditState(); // reset all edit state when drilling into a slot
   }
@@ -595,22 +601,29 @@ export async function undoHistoryEntry(idx: number): Promise<void> {
   const entry = state.editHistory[idx];
   if (!entry) return;
 
-  if (entry.type === FORM_TYPE.PLC_SLOT) {
-    const rack = await getById('assets', entry.id);
-    if (rack) {
-      const slots = [...(rack.slots || [])];
-      const sIdx  = slots.findIndex((s: any) => s.slotNumber === entry.slotNumber);
-      if (sIdx !== -1) {
-        slots[sIdx] = { ...slots[sIdx], [entry.field]: entry.prevValue };
-        await upsert('assets', { ...rack, slots });
+  // Save any pending detail-panel edit first, so the re-render below can't
+  // drop it and a pending edit to this same field can't overwrite the undo.
+  const flushed = await flushPendingAutosave();
+  if (!flushed.ok) { showToast('Fix the highlighted field first', 'error'); return; }
+
+  await enqueueDetailWrite(async () => {
+    if (entry.type === FORM_TYPE.PLC_SLOT) {
+      const rack = await getById('assets', entry.id);
+      if (rack) {
+        const slots = [...(rack.slots || [])];
+        const sIdx  = slots.findIndex((s: any) => s.slotNumber === entry.slotNumber);
+        if (sIdx !== -1) {
+          slots[sIdx] = { ...slots[sIdx], [entry.field]: entry.prevValue };
+          await upsert('assets', { ...rack, slots });
+        }
+      }
+    } else {
+      const current = await getById(entry.type as EntityType, entry.id);
+      if (current) {
+        await upsert(entry.type as EntityType, { ...current, [entry.field]: entry.prevValue });
       }
     }
-  } else {
-    const current = await getById(entry.type as EntityType, entry.id);
-    if (current) {
-      await upsert(entry.type as EntityType, { ...current, [entry.field]: entry.prevValue });
-    }
-  }
+  });
 
   await refreshAll();
   state.editHistory.splice(idx, 1);

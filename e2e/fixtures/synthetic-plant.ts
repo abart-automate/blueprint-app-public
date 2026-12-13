@@ -18,6 +18,7 @@ export const IDS = {
   power: 'power-test-1',
   network: 'network-test-1',
   hmi: 'asset-test-hmi',
+  rack: 'asset-test-plc',
 } as const;
 
 export const syntheticPlant: Dataset = {
@@ -39,6 +40,15 @@ export const syntheticPlant: Dataset = {
       id: IDS.hmi, name: 'Test HMI 1', assetClass: 'HMI',
       areaId: IDS.area, panelId: IDS.panel,
       networkPorts: [{ portNumber: 1, networkId: IDS.network, ipAddress: '192.0.2.10' }],
+      ...stamp,
+    },
+    {
+      id: IDS.rack, name: 'Test PLC Rack 1', assetClass: 'PLC',
+      areaId: IDS.area, panelId: IDS.panel,
+      slots: [
+        { slotNumber: 0, name: 'Test CPU',       cardType: 'Controller', networkPorts: [] },
+        { slotNumber: 1, name: 'Test Spare Card', cardType: 'Specialty',  terminalWiring: [] },
+      ],
       ...stamp,
     },
   ],
