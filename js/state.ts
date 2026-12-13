@@ -52,6 +52,12 @@ export interface EditHistoryEntry {
   prevValue: any;
   ts: string;
   slotNumber?: number;
+  /**
+   * PLC slot entries only: the card's stable uid (js/integrity.ts). Undo finds
+   * the card by this, since slotNumber shifts on reorder/delete; slotNumber is
+   * only a fallback for entries recorded before uids existed.
+   */
+  slotUid?: string;
 }
 
 export interface State {

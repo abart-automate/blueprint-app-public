@@ -19,6 +19,7 @@ export const IDS = {
   network: 'network-test-1',
   hmi: 'asset-test-hmi',
   rack: 'asset-test-plc',
+  switch: 'asset-test-switch',
 } as const;
 
 export const syntheticPlant: Dataset = {
@@ -33,7 +34,7 @@ export const syntheticPlant: Dataset = {
     { id: IDS.power, name: 'Test Power 1', panelId: IDS.panel, ...stamp },
   ],
   networks: [
-    { id: IDS.network, name: 'Test Network 1', ...stamp },
+    { id: IDS.network, name: 'Test Network 1', powerId: IDS.power, ...stamp },
   ],
   assets: [
     {
@@ -49,6 +50,14 @@ export const syntheticPlant: Dataset = {
         { slotNumber: 0, name: 'Test CPU',       cardType: 'Controller', networkPorts: [] },
         { slotNumber: 1, name: 'Test Spare Card', cardType: 'Specialty',  terminalWiring: [] },
       ],
+      ...stamp,
+    },
+    {
+      // Port 1 is wired to the rack's CPU card, addressed as (rack id, slotNumber 0).
+      id: IDS.switch, name: 'Test Switch 1', assetClass: 'Network Switch', assetSubclass: 'Managed',
+      areaId: IDS.area, panelId: IDS.panel,
+      switchNetworks: [{ networkId: IDS.network }],
+      switchPorts: [{ portName: 'Port 1', networkId: IDS.network, assetId: IDS.rack, slotNumber: 0 }],
       ...stamp,
     },
   ],

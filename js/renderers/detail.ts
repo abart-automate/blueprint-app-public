@@ -3,12 +3,13 @@ import type { EntityConfig, EntityType, FieldDef, FormType } from '../entity-con
 import type { EditHistoryEntry } from '../state.js';
 import type { NormalizedMediaItem } from '../utils.js';
 
-import { getById, setSetting, upsert } from '../db.js';
+import { getAll, getById, setSetting, upsert } from '../db.js';
+import { remapSwitchPortSlots, withSlotUids } from '../integrity.js';
 import { ASSET_CLASS_NETWORK_PORTS, ASSIGN_STORE_MAP, CARD_TYPE_IO_TYPES, CARD_TYPE_NET_TYPES, CARD_TYPE_TERMINAL_TYPES, ENTITY, FORM_TYPE, ICON_BACK, ICON_CHEVRON, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_DUPLICATE, ICON_GRIP, ICON_RM, PLC_CARD_TYPE_FIELDS } from '../entity-config.js';
 import { confirm, el, refreshAll, showToast, state } from '../state.js';
 import { attachFieldEmptyToggle, buildDetailCompletenessHtml, buildEnumOptions, buildLegacyNetworkPortRow, buildRefOptions, debounce, entityIcon, esc, formatNetworkPortLabels, freshenMediaItems, getCardThumbSrc, getEffectiveFields, getEntityNetworkPorts, isSwitchAsset, itemTables, normalizeMediaItems, renumberSlots, resolveFieldOptions, resolveRefName, revokeBlobUrlsInContainer, sortByName } from '../utils.js';
 import { IO_SIGNAL_OPTS, IO_WIRING_OPTS, renderItemTableDetail, renderMediaGallery, renderMediaSlot, renderNetworkPortsTableDetail, renderPowerBusTableDetail, renderSwitchNetworksTableDetail, renderSwitchPortsTableDetail } from './tables.js';
-import { deleteItem, duplicateItem, validateRequiredFields, validateUniqueIp, validateUniqueName } from '../operations.js';
+import { cascadePanelAreaToAssets, deleteItem, duplicateItem, validateRequiredFields, validateUniqueIp, validateUniqueName } from '../operations.js';
 import { cardHTML, closeDetail, openAssignOrCreate, openDetail, openSheet, openSlotDetail, openSlotForm, refreshHistoryUi } from '../app.js';
 /* ============================================================
    DETAIL VIEW RENDERERS
@@ -1487,6 +1488,7 @@ export function appendEditHistoryEntries(
   diffs: Array<{ field: string, prevValue: any }>,
   fieldLabelFor: (field: string) => string,
   slotNumber?: number,
+  slotUid?: string,
 ): void {
   for (const { field, prevValue } of diffs) {
     history.push({
@@ -1494,6 +1496,7 @@ export function appendEditHistoryEntries(
       label: `${recordLabel} — ${fieldLabelFor(field)}`,
       ts: new Date().toISOString(),
       slotNumber,
+      ...(slotUid ? { slotUid } : {}),
     });
   }
   while (history.length > EDIT_HISTORY_LIMIT) history.shift();
@@ -1512,9 +1515,10 @@ function pushEditHistoryEntries(
   diffs: Array<{ field: string, prevValue: any }>,
   fieldLabelFor: (field: string) => string,
   slotNumber?: number,
+  slotUid?: string,
 ): void {
   if (!diffs.length) return;
-  appendEditHistoryEntries(state.editHistory, type, id, recordLabel, diffs, fieldLabelFor, slotNumber);
+  appendEditHistoryEntries(state.editHistory, type, id, recordLabel, diffs, fieldLabelFor, slotNumber, slotUid);
   void setSetting('editHistory', state.editHistory);
   refreshHistoryUi();
 }
@@ -1535,10 +1539,18 @@ async function mutateRackSlots(rackId: string, mutate: (slots: any[]) => any[] |
     await enqueueDetailWrite(async () => {
       const rack = await getById('assets', rackId);
       if (!rack) return;
-      const next = mutate([...(rack.slots || [])]);
+      const before = withSlotUids(rack.slots || []);
+      const next = mutate([...before]);
       if (!next) return;
-      const saved = await upsert('assets', { ...rack, slots: renumberSlots(next) });
+      const after = withSlotUids(renumberSlots(next));
+      const saved = await upsert('assets', { ...rack, slots: after });
       patchCacheRecord('assets', saved);
+      // Switch ports address a card by (rack, slotNumber): move them with their
+      // card, or unwire them if it was deleted.
+      for (const a of await getAll('assets')) {
+        const ports = remapSwitchPortSlots(a.switchPorts, rackId, before, after);
+        if (ports) patchCacheRecord('assets', await upsert('assets', { ...a, switchPorts: ports }));
+      }
     });
   } catch (err) {
     showToast('Failed to update slots', 'error');
@@ -1615,9 +1627,11 @@ async function autosaveTickJob(): Promise<DetailValidationResult> {
   };
 
   if (type === FORM_TYPE.PLC_SLOT) {
-    const rack = await getById('assets', id);
+    const stored = await getById('assets', id);
     if (session !== _sessionId) return { ok: true };
-    if (!rack) return done(_editGeneration);
+    if (!stored) return done(_editGeneration);
+    // Stable card uids, so this edit's undo entry can find the card after a reorder.
+    const rack: DbRecord = { ...stored, slots: withSlotUids(stored.slots || []) };
     const gen = _editGeneration;
     const beforeSlot = rack.slots?.find((s: any) => s.slotNumber === slotNumber);
     const built = buildSlotDetailItem(rack, slotNumber as number);
@@ -1627,7 +1641,7 @@ async function autosaveTickJob(): Promise<DetailValidationResult> {
     if (beforeSlot) {
       const diffs       = diffSlotEditableKeys(beforeSlot, built.updatedSlot);
       const recordLabel = `${rack.name || 'PLC Rack'} — Slot ${slotNumber}${built.updatedSlot.name ? ` (${built.updatedSlot.name})` : ''}`;
-      pushEditHistoryEntries(type, id, recordLabel, diffs, f => resolveSlotFieldLabel(built.updatedSlot, f), slotNumber as number);
+      pushEditHistoryEntries(type, id, recordLabel, diffs, f => resolveSlotFieldLabel(built.updatedSlot, f), slotNumber as number, beforeSlot.uid);
     }
     return done(gen);
   }
@@ -1648,6 +1662,10 @@ async function autosaveTickJob(): Promise<DetailValidationResult> {
 
   const diffs = diffEntityEditableKeys(entityType, item, built);
   await persistDetailItem(entityType, built);
+  // Same rule as the sheet form: a panel's assets follow it to its new area.
+  if (entityType === 'panels' && (built.areaId || '') !== (item.areaId || '')) {
+    for (const a of await cascadePanelAreaToAssets(id, built.areaId)) patchCacheRecord('assets', a);
+  }
   const recordLabel = built.name || item.name || ENTITY[entityType].label;
   pushEditHistoryEntries(type, id, recordLabel, diffs, f => resolveEntityFieldLabel(entityType, built, f));
   return done(gen);

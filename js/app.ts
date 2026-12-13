@@ -9,7 +9,7 @@ import { base64ToMediaItem, buildLegacyNetworkPortRow, calcAreaCompleteness, cal
 import { renderMediaGallery } from './renderers/tables.js';
 import { renderForm } from './renderers/form.js';
 import { enqueueDetailWrite, flushOrBlockPendingAutosave, flushPendingAutosave, renderDetail, resetAutosaveSession } from './renderers/detail.js';
-import { clearAllData, deleteItem, importData, showExportOptions } from './operations.js';
+import { cascadePanelAreaToAssets, clearAllData, deleteItem, importData, showExportOptions } from './operations.js';
 import { renderPartsLibraryPage } from './parts-library.js';
 /* ============================================================
    MAIN PAGE CONTROLLER
@@ -606,29 +606,40 @@ export async function undoHistoryEntry(idx: number): Promise<void> {
   const flushed = await flushPendingAutosave();
   if (!flushed.ok) { showToast('Fix the highlighted field first', 'error'); return; }
 
-  await enqueueDetailWrite(async () => {
+  // Returns false when the record (or PLC card) the entry belongs to is gone.
+  const applied = await enqueueDetailWrite(async (): Promise<boolean> => {
     if (entry.type === FORM_TYPE.PLC_SLOT) {
       const rack = await getById('assets', entry.id);
-      if (rack) {
-        const slots = [...(rack.slots || [])];
-        const sIdx  = slots.findIndex((s: any) => s.slotNumber === entry.slotNumber);
-        if (sIdx !== -1) {
-          slots[sIdx] = { ...slots[sIdx], [entry.field]: entry.prevValue };
-          await upsert('assets', { ...rack, slots });
-        }
-      }
-    } else {
-      const current = await getById(entry.type as EntityType, entry.id);
-      if (current) {
-        await upsert(entry.type as EntityType, { ...current, [entry.field]: entry.prevValue });
-      }
+      if (!rack) return false;
+      const slots = [...(rack.slots || [])];
+      // Find the card by its stable uid — its slotNumber may have changed since
+      // (reorder/delete). slotNumber is only a fallback for pre-uid entries.
+      const sIdx = entry.slotUid
+        ? slots.findIndex((s: any) => s.uid === entry.slotUid)
+        : slots.findIndex((s: any) => s.slotNumber === entry.slotNumber);
+      if (sIdx === -1) return false;
+      slots[sIdx] = { ...slots[sIdx], [entry.field]: entry.prevValue };
+      await upsert('assets', { ...rack, slots });
+      return true;
     }
+    const current = await getById(entry.type as EntityType, entry.id);
+    if (!current) return false;
+    await upsert(entry.type as EntityType, { ...current, [entry.field]: entry.prevValue });
+    // Same rule as every other panel-area change: its assets follow it.
+    if (entry.type === 'panels' && entry.field === 'areaId') {
+      await cascadePanelAreaToAssets(entry.id, entry.prevValue);
+    }
+    return true;
   });
 
   await refreshAll();
   state.editHistory.splice(idx, 1);
   await setSetting('editHistory', state.editHistory);
   refreshHistoryUi();
+  if (!applied) {
+    showToast('That record no longer exists — removed from history', 'error');
+    return;
+  }
   if (state.detailType) await renderDetail({ preserveScroll: true });
   await renderPage();
   showToast('Change undone', 'success');

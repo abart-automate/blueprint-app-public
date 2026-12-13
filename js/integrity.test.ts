@@ -1,0 +1,78 @@
+import { describe, it, expect } from 'vitest';
+import { withSlotUids, remapSwitchPortSlots, stripDeletedRefs } from './integrity.js';
+
+describe('withSlotUids', () => {
+  it('keeps existing uids and mints missing ones', () => {
+    const out = withSlotUids([{ uid: 'a', name: 'x' }, { name: 'y' }]);
+    expect(out[0].uid).toBe('a');
+    expect(out[1].uid).toMatch(/^[0-9a-f-]{36}$/);
+  });
+
+  it('re-mints a duplicated uid, keeping the first occurrence', () => {
+    const out = withSlotUids([{ uid: 'a' }, { uid: 'a' }]);
+    expect(out[0].uid).toBe('a');
+    expect(out[1].uid).not.toBe('a');
+  });
+});
+
+describe('remapSwitchPortSlots', () => {
+  const before = [{ uid: 'cpu' }, { uid: 'io' }];
+  const port = (slotNumber: number | null, assetId = 'rack') => ({ portName: 'P1', assetId, slotNumber });
+
+  it('moves a port to its card\'s new position after a reorder', () => {
+    expect(remapSwitchPortSlots([port(0)], 'rack', before, [{ uid: 'io' }, { uid: 'cpu' }]))
+      .toEqual([port(1)]);
+  });
+
+  it('unwires a port whose card was deleted', () => {
+    expect(remapSwitchPortSlots([port(0)], 'rack', before, [{ uid: 'io' }]))
+      .toEqual([{ portName: 'P1', assetId: '', slotNumber: null }]);
+  });
+
+  it('returns null when nothing moved, or the port points at another rack / no slot', () => {
+    expect(remapSwitchPortSlots([port(0)], 'rack', before, before)).toBeNull();
+    expect(remapSwitchPortSlots([port(0, 'other')], 'rack', before, [{ uid: 'io' }])).toBeNull();
+    expect(remapSwitchPortSlots([port(null)], 'rack', before, [{ uid: 'io' }])).toBeNull();
+  });
+});
+
+describe('stripDeletedRefs', () => {
+  const del = new Set(['gone']);
+
+  it('returns null for a record with no reference to a deleted id', () => {
+    expect(stripDeletedRefs({ id: 'r', areaId: 'keep', networkPorts: [{ networkId: 'keep' }] }, del)).toBeNull();
+  });
+
+  it('clears scalar refs and assignment', () => {
+    expect(stripDeletedRefs({ id: 'r', powerId: 'gone', assignedToType: 'Area', assignedToId: 'gone' }, del))
+      .toMatchObject({ powerId: '', assignedToType: '', assignedToId: '' });
+  });
+
+  it('unlinks network ports, drops VLAN rows, unwires switch ports', () => {
+    const out = stripDeletedRefs({
+      id: 'sw',
+      networkPorts:   [{ portNumber: 1, networkId: 'gone' }],
+      switchNetworks: [{ networkId: 'gone' }, { networkId: 'keep' }],
+      switchPorts:    [{ networkId: 'gone', assetId: 'gone', slotNumber: 2 }],
+    }, del);
+    expect(out?.networkPorts).toEqual([{ portNumber: 1, networkId: '' }]);
+    expect(out?.switchNetworks).toEqual([{ networkId: 'keep' }]);
+    expect(out?.switchPorts).toEqual([{ networkId: '', assetId: '', slotNumber: null }]);
+  });
+
+  it('cleans PLC slot network ports and power-bus rows', () => {
+    const out = stripDeletedRefs({
+      id: 'rack',
+      slots: [
+        { slotNumber: 0, networkPorts: [{ networkId: 'gone' }] },
+        { slotNumber: 1, powerBus: [{ refId: 'gone' }, { refId: 'keep' }] },
+        { slotNumber: 2, name: 'untouched' },
+      ],
+    }, del);
+    expect(out?.slots).toEqual([
+      { slotNumber: 0, networkPorts: [{ networkId: '' }] },
+      { slotNumber: 1, powerBus: [{ refId: 'keep' }] },
+      { slotNumber: 2, name: 'untouched' },
+    ]);
+  });
+});

@@ -8,7 +8,8 @@ import { $, confirm, confirmThreeWay, promptInput, refreshAll, showToast, state 
 import { assertNever, base64ToMediaItem, freshenMediaItems, getEffectiveFields, isSwitchAsset, itemTables, renumberSlots, revokeAllMediaUrls } from './utils.js';
 import { flushPendingAutosave, renderDetail } from './renderers/detail.js';
 import { savePartsLibForm } from './parts-library.js';
-import { closeDetail, closeSheet, openDetail, renderPage } from './app.js';
+import { closeDetail, closeSheet, openDetail, refreshHistoryUi, renderPage } from './app.js';
+import { stripDeletedRefs, withSlotUids } from './integrity.js';
 import { exportExcel, exportToZip } from './export.js';
 import { processXlsxImport } from './import.js';
 import { mergeJsonImport } from './json-merge.js';
@@ -113,9 +114,11 @@ export async function saveSlotForm(): Promise<void> {
     }
     const slots = [...(rack.slots || [])];
     const idx   = slots.findIndex(s => s.slotNumber === slotNumber);
-    if (idx >= 0) slots[idx] = slotData; else slots.push(slotData);
+    // Editing an existing card keeps its stable uid (undo history and switch-port
+    // wiring find the card by it — see js/integrity.ts).
+    if (idx >= 0) slots[idx] = { ...slotData, uid: slots[idx].uid }; else slots.push(slotData);
     // Renumber after every mutation so slotNumber always matches array index.
-    const numbered = renumberSlots(slots);
+    const numbered = withSlotUids(renumberSlots(slots));
     try {
       await upsert('assets', { ...rack, slots: numbered });
       await refreshAll();
@@ -287,12 +290,7 @@ export async function saveEntityForm(): Promise<void> {
   // When a panel's area changes, propagate the new areaId to every asset assigned to that panel
   // so assets always reflect the area of their containing panel.
   if (type === 'panels' && oldPanelAreaId !== undefined && saved.areaId !== oldPanelAreaId) {
-    const allAssets = await getAll('assets');
-    await Promise.all(
-      allAssets
-        .filter(a => a.panelId === saved.id)
-        .map(a => upsert('assets', { ...a, areaId: saved.areaId || '' }))
-    );
+    await cascadePanelAreaToAssets(saved.id as string, saved.areaId);
   }
 
   await refreshAll();
@@ -340,23 +338,24 @@ export async function deleteItem(type: EntityType, id: string, name: string): Pr
     );
   }
 
+  // Let any pending/in-flight detail-panel write land first — otherwise an
+  // autosave that read this record before the delete could write it back.
+  await flushPendingAutosave();
+
+  const deleted = new Set<string>([id]);
   await remove(type, id);
 
   if (deleteChildren) {
     for (const rel of childRels) {
       for (const item of rel.items) {
-        await cascadeDeleteItem(rel.store, item.id as string);
-      }
-    }
-  } else {
-    for (const rel of childRels) {
-      for (const item of rel.items) {
-        const updated = { ...item, [rel.field]: '' };
-        if (rel.field === 'assignedToId') updated.assignedToType = '';
-        await upsert(rel.store, updated);
+        await cascadeDeleteItem(rel.store, item.id as string, deleted);
       }
     }
   }
+  // Kept children are unlinked here too: every reference to a deleted record,
+  // anywhere (scalar refs, network ports, switch VLANs/ports, PLC power bus),
+  // plus its undo-history entries, is removed — not just the child relation.
+  await scrubReferencesTo(deleted);
 
   await refreshAll();
   closeDetail();
@@ -364,16 +363,54 @@ export async function deleteItem(type: EntityType, id: string, name: string): Pr
   renderPage();
 }
 
-export async function cascadeDeleteItem(type: EntityType, id: string): Promise<void> {
+export async function cascadeDeleteItem(type: EntityType, id: string, deleted?: Set<string>): Promise<void> {
   for (const rel of _getChildren(type)) {
     let children = (state.cache[rel.store] || []).filter(i => i[rel.field] === id);
     const relFilter = (rel as any).filter;
     if (relFilter) children = children.filter(relFilter);
     for (const child of children) {
-      await cascadeDeleteItem(rel.store, child.id as string);
+      await cascadeDeleteItem(rel.store, child.id as string, deleted);
     }
   }
   await remove(type, id);
+  deleted?.add(id);
+}
+
+const ENTITY_STORES: EntityType[] = ['areas', 'panels', 'power', 'safety', 'networks', 'assets'];
+
+/**
+ * Removes every reference to the given (already-deleted) record ids from all
+ * entity records (see stripDeletedRefs in js/integrity.ts) and drops their
+ * undo-history entries. Reads fresh from IndexedDB, not the cache.
+ */
+export async function scrubReferencesTo(deleted: Set<string>): Promise<void> {
+  if (!deleted.size) return;
+  for (const store of ENTITY_STORES) {
+    for (const rec of await getAll(store)) {
+      const cleaned = stripDeletedRefs(rec, deleted);
+      if (cleaned) await upsert(store, cleaned);
+    }
+  }
+  const kept = state.editHistory.filter(h => !deleted.has(h.id));
+  if (kept.length !== state.editHistory.length) {
+    state.editHistory = kept;
+    await setSetting('editHistory', kept);
+    refreshHistoryUi();
+  }
+}
+
+/**
+ * Keeps every asset in a panel in that panel's area (the app's rule — assets
+ * always reflect their containing panel's area). Called whenever a panel's
+ * areaId changes: sheet form save, detail-panel autosave and undo. Returns
+ * the assets it rewrote.
+ */
+export async function cascadePanelAreaToAssets(panelId: string, areaId: string | undefined): Promise<DbRecord[]> {
+  const target = areaId || '';
+  const moved = (await getAll('assets')).filter(a => a.panelId === panelId && (a.areaId || '') !== target);
+  const saved: DbRecord[] = [];
+  for (const a of moved) saved.push(await upsert('assets', { ...a, areaId: target }));
+  return saved;
 }
 
 /* ============================================================
