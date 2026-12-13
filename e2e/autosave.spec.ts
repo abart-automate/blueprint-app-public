@@ -87,7 +87,7 @@ const PNG_1PX = Buffer.from(
 test('adding a photo right after a field edit keeps both', async ({ app }) => {
   await openFromList(app, 'panels', IDS.panel);
   await nameInput(app).fill('Test Panel 1 (edited)');
-  await app.locator('#det-gallery input[type="file"]').setInputFiles({ name: 'test.png', mimeType: 'image/png', buffer: PNG_1PX });
+  await app.locator('#det-gallery input[type="file"][multiple]') /* "Choose Photo / Video" */.setInputFiles({ name: 'test.png', mimeType: 'image/png', buffer: PNG_1PX });
 
   await expect.poll(async () => {
     const r = await readRecord(app, 'panels', IDS.panel);

@@ -19,6 +19,7 @@
  */
 import { initDB, clearStore, STORES } from '../db.js';
 import { state } from '../state.js';
+import type { MediaItem } from '../media.js';
 
 export async function resetDb(): Promise<void> {
   await initDB();
@@ -39,4 +40,9 @@ export async function resetDb(): Promise<void> {
 /** A small, obviously-fake image blob for media tests (never real user content). */
 export function fakeImageBlob(tag = 'test'): Blob {
   return new Blob([`fake-image:${tag}`], { type: 'image/png' });
+}
+
+/** An in-memory media item as the picker hands it to the detail panel (bytes already stored). */
+export function fakeMediaItem(tag = 'test'): MediaItem {
+  return { mediaId: `media-${tag}-${crypto.randomUUID()}`, mimeType: 'image/png', blob: fakeImageBlob(tag) };
 }

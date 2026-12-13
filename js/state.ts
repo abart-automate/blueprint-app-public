@@ -1,6 +1,6 @@
 import type { DbRecord, StoreName } from './db.js';
-import type { FormType } from './entity-config.js';
-import type { NormalizedMediaItem } from './utils.js';
+import type { EntityType, FormType } from './entity-config.js';
+import type { MediaItem } from './media.js';
 
 import { getAll } from './db.js';
 /* ============================================================
@@ -10,11 +10,11 @@ import { getAll } from './db.js';
    ============================================================ */
 
 /**
- * A media item as held in state's *editable* image/photo arrays (already
- * normalized — see utils.js's normalizeMediaItems() for the raw stored-value
- * shapes this gets built from).
+ * A media item as held in state's editable image/photo arrays (detail panel,
+ * form sheet, Quick Add): a stored MediaRef plus its loaded Blobs — see media.ts.
+ * Records store toMediaRefs() of these, never the Blobs themselves.
  */
-export interface EditableMediaItem { blob: Blob, mimeType: string }
+export type EditableMediaItem = MediaItem;
 
 export interface ItemTableRow { terminal?: string, label?: string }
 
@@ -69,14 +69,10 @@ export interface State {
   detailSlotNumber: number | null;
   /** Pending field-level edits (key -> value). */
   detailChanges: Record<string, any>;
-  /**
-   * "Other Media" gallery. Unlike formImages, not blob-converted at load
-   * time (normalizeMediaItems() may leave legacy base64 items without a
-   * real Blob) — freshenMediaItems() only runs at save time.
-   */
-  detailImages: NormalizedMediaItem[];
+  /** "Other Media" gallery, loaded from the `media` store (media.ts loadMedia()). */
+  detailImages: MediaItem[];
   /** Keyed by required-photo slot name. */
-  detailNamedPhotos: Record<string, NormalizedMediaItem[]>;
+  detailNamedPhotos: Record<string, MediaItem[]>;
   /** True after any add/remove so the navigation guard fires. */
   detailMediaDirty: boolean;
   /** Keyed by wiring-table key. */
@@ -105,6 +101,11 @@ export interface State {
    * 'editHistory') so it survives a reload.
    */
   editHistory: EditHistoryEntry[];
+
+  /** Entity type currently selected in the Quick Add modal. Null when modal is closed. */
+  qaType: EntityType | null;
+  /** "Other Media" items accumulated while the Quick Add modal is open. */
+  qaImages: EditableMediaItem[];
 
   formType: FormType | null;
   formId: string | null;
@@ -155,7 +156,7 @@ export const state: State = {
   detailChanges:    {},        // pending field-level edits (key → value)
   // Editable media and table state for the detail panel, mirroring the form state pattern.
   // Initialized from the current item when the detail opens; cleared on save/discard/close.
-  detailImages:          [],   // Array<{blob, mimeType}> for the "Other Media" gallery
+  detailImages:          [],   // MediaItem[] for the "Other Media" gallery
   detailNamedPhotos:     {},   // { [slotName]: Array<{blob, mimeType}> } for required photo slots
   detailMediaDirty:      false, // true after any add/remove so navigation guard fires
   detailItemTables:      {},   // { [tableKey]: Array<{terminal, label}> } for wiring tables
@@ -169,6 +170,10 @@ export const state: State = {
   // --- Detail-panel autosave / undo history ---
   hasPendingAutosave: false,
   editHistory:        [],   // undoable field-level edits, up to EDIT_HISTORY_LIMIT; loaded from settings at init (see js/init.js)
+
+  // --- Quick Add modal ---
+  qaType:   null,
+  qaImages: [],
 
   // --- Active form ---
   formType:            null,
@@ -213,6 +218,9 @@ export interface ElRefs {
   toast: HTMLElement, nav: HTMLElement,
   historyToggle: HTMLButtonElement, historyBadge: HTMLElement,
   historyPanel: HTMLElement, historyList: HTMLElement,
+  qaBackdrop: HTMLElement, qaModal: HTMLElement, qaTitle: HTMLElement,
+  qaCancel: HTMLButtonElement, qaSave: HTMLButtonElement,
+  qaTypeBar: HTMLElement, qaBody: HTMLElement,
 }
 
 /**
@@ -268,6 +276,13 @@ export function initEl(): void {
     historyBadge:  $('history-badge'),
     historyPanel:  $('history-panel'),
     historyList:   $('history-panel-list'),
+    qaBackdrop:    $('qa-backdrop'),
+    qaModal:       $('qa-modal'),
+    qaTitle:       $('qa-title'),
+    qaCancel:      $('qa-cancel') as HTMLButtonElement | null,
+    qaSave:        $('qa-save') as HTMLButtonElement | null,
+    qaTypeBar:     $('qa-type-bar'),
+    qaBody:        $('qa-body'),
   };
   const missing = Object.entries(refs).filter(([, node]) => !node).map(([name]) => name);
   if (missing.length) {

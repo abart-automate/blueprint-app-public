@@ -19,7 +19,7 @@ document.body.innerHTML = indexHtml.slice(indexHtml.indexOf('<body'), indexHtml.
   .replace(/^<body[^>]*>/, '')
   .replace(/<script[\s\S]*?<\/script>/g, '');
 
-const { resetDb, fakeImageBlob } = await import('../test/idb-setup.js');
+const { resetDb, fakeMediaItem } = await import('../test/idb-setup.js');
 const { upsert, getById } = await import('../db.js');
 const stateModule = await import('../state.js');
 const { state, initEl } = stateModule;
@@ -111,7 +111,7 @@ describe('autosave vs immediate media saves', () => {
     typeInto('name', 'Test Panel 1 (edited)');
 
     vi.advanceTimersByTime(1100); // field tick starts
-    state.detailImages.push({ blob: fakeImageBlob('photo'), mimeType: 'image/png' });
+    state.detailImages.push(fakeMediaItem('photo'));
     const media = persistDetailMedia('panels', PANEL); // gallery onAdd fires
     vi.useRealTimers();
     await media;
@@ -124,9 +124,9 @@ describe('autosave vs immediate media saves', () => {
 
   it('two quick photo adds both survive, whichever save finishes first (bug #5)', async () => {
     await openInPanel('panels', PANEL);
-    state.detailImages.push({ blob: fakeImageBlob('first'), mimeType: 'image/png' });
+    state.detailImages.push(fakeMediaItem('first'));
     const first = persistDetailMedia('panels', PANEL);
-    state.detailImages.push({ blob: fakeImageBlob('second'), mimeType: 'image/png' });
+    state.detailImages.push(fakeMediaItem('second'));
     const second = persistDetailMedia('panels', PANEL);
     await Promise.all([first, second]);
 

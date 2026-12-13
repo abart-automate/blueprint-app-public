@@ -1,12 +1,23 @@
 import type { DbRecord } from './db.js';
 import type { EntityType, EnumFieldDef, FieldDef } from './entity-config.js';
 import type { ChecklistItem } from './utils.js';
+import type { InlineMediaItem, MediaFields, MediaItem } from './media.js';
+import type { JsonExportPayload } from './json-format.js';
 
 import { getAll, getSetting } from './db.js';
 import { ASSIGN_STORE_MAP, ENTITY } from './entity-config.js';
-import { showToast } from './state.js';
-import { calcChecklistAutoItems, getEffectiveFields } from './utils.js';
+import { confirm, showToast } from './state.js';
+import { calcChecklistAutoItems, errorMessage, getEffectiveFields } from './utils.js';
+import { collectEntityMedia, dataUrlDecodedSize, isMediaRef, loadEntityMedia, mediaFileNames, readMediaForExport, sanitizeFilename } from './media.js';
 import { getRunningBuild } from './app.js';
+import { saveBlob, saveMediaFilesToDevice, shouldShareFiles } from './device-save.js';
+import { REF_FIELD_MAP } from './entity-refs.js';
+import { InvalidExportFileError } from './json-format.js';
+import { readJsonExportFile } from './json-export-reader.js';
+
+// REF_FIELD_MAP moved to entity-refs.ts (the single definition of entity
+// references); re-exported here because import.ts reads it from this module.
+export { REF_FIELD_MAP };
 // ZIP Export Module for Blueprint App
 // Exports object hierarchy: Areas > Panels > (Power/Safety/Assets)
 // Unassigned items go in "Field Folder" directories
@@ -28,6 +39,15 @@ export async function exportToZip(): Promise<void> {
       getAll('safety'),
       getAll('assets')
     ]);
+    const checklistCustom = (await getSetting('checklistItems')) || [];
+
+    // With original-resolution photos a full export can exceed what a phone can
+    // hold in memory while JSZip builds the archive — warn before trying.
+    const mediaBytes = estimateMediaBytes([...areas, ...panels, ...power, ...safety, ...assets, ...checklistCustom]);
+    if (!(await confirmLargeExport(mediaBytes, 'ZIP'))) return;
+    showExportProgress('Starting export...'); // reopen in case the prompt closed it (no-op visually otherwise)
+
+    _zipMissingMedia = 0;
 
     // Build indexing maps
     const areaMap = new Map(areas.map(a => [a.id, a]));
@@ -77,7 +97,6 @@ export async function exportToZip(): Promise<void> {
     // Checklist snapshot at ZIP root.
     // Image blobs cannot be JSON-serialised, so strip them from the snapshot;
     // media files are written to Checklist/<item>/ subfolders below.
-    const checklistCustom = (await getSetting('checklistItems')) || [];
     const customItemsForJson = checklistCustom.map(({ images: _i, ...rest }: any) => rest);
     // Raw SW_BUILD stamp, not a semver string — write-only metadata (never read
     // back on import), included so a support conversation about an exported
@@ -99,28 +118,22 @@ export async function exportToZip(): Promise<void> {
       const itemFolder = checklistFolder.folder(folderName);
       const { images: _imgs, ...itemData } = item;
       itemFolder.file('data.json', JSON.stringify(itemData, null, 2));
-      _exportMedia(item, itemFolder.folder('photos'));
+      await _exportMedia(item, itemFolder.folder('photos'));
     }
 
     // Generate and download ZIP
     updateProgress(totalItems, totalItems, 'Generating ZIP file...');
-    const zipBlob = await zip.generateAsync({ type: 'blob' });
-    const url = URL.createObjectURL(zipBlob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `blueprint-export-${new Date().toISOString().split('T')[0]}.zip`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-
-    hideExportProgress();
-    showToast('Export completed successfully!', 'success');
+    const zipBlob = await zip.generateAsync({ type: 'blob', mimeType: 'application/zip' });
+    if (await deliverExport(zipBlob, `blueprint-export-${new Date().toISOString().split('T')[0]}.zip`)) {
+      showToast(_zipMissingMedia
+        ? `Export completed — ${_zipMissingMedia} unavailable photo(s) could not be included`
+        : 'Export completed successfully!', 'success');
+    }
 
   } catch (error) {
     console.error('Export failed:', error);
     hideExportProgress();
-    showToast('Export failed: ' + (error instanceof Error ? error.message : String(error)), 'error');
+    showToast('Export failed: ' + errorMessage(error), 'error');
   }
 }
 
@@ -214,14 +227,13 @@ export async function exportExcel(): Promise<void> {
     const workbookArray = XLSX.write(workbook, { bookType: 'xlsx', type: 'array' });
     const finalArray = await postProcessXlsx(workbookArray, sheetMeta);
     const blob = new Blob([finalArray], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
-    downloadBlob(blob, `blueprint-export-${new Date().toISOString().split('T')[0]}.xlsx`);
-
-    hideExportProgress();
-    showToast('Excel export completed successfully!', 'success');
+    if (await deliverExport(blob, `blueprint-export-${new Date().toISOString().split('T')[0]}.xlsx`)) {
+      showToast('Excel export completed successfully!', 'success');
+    }
   } catch (error) {
     console.error('Excel export failed:', error);
     hideExportProgress();
-    showToast('Excel export failed: ' + (error instanceof Error ? error.message : String(error)), 'error');
+    showToast('Excel export failed: ' + errorMessage(error), 'error');
   }
 }
 
@@ -667,14 +679,6 @@ export function prettifyKey(key: string): string {
     .trim();
 }
 
-export const REF_FIELD_MAP: Record<string, EntityType> = {
-  areaId:    'areas',
-  panelId:   'panels',
-  powerId:   'power',
-  safetyId:  'safety',
-  networkId: 'networks',
-};
-
 export function buildMap(items: DbRecord[]): Map<string, DbRecord> {
   return new Map(items.map(item => [item.id as string, item]));
 }
@@ -684,15 +688,107 @@ export function sanitizeSheetName(name: string): string {
   return safe.substring(0, 31);
 }
 
-export function downloadBlob(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+/* ---- SAVING GENERATED FILES (desktop, Android, iOS) ---- */
+
+/**
+ * Above this much media (original bytes), the ZIP and JSON exports ask before
+ * building one large file. See confirmLargeExport().
+ */
+export const LARGE_EXPORT_WARN_BYTES = 500 * 1024 * 1024;
+
+/** Per-format advice in the large-export prompt: what to do if the device can't build the file. */
+const LARGE_EXPORT_ADVICE: Record<'ZIP' | 'JSON', string> = {
+  ZIP:  'to build in one ZIP. Use "Download All Photos" on individual items if it fails.',
+  JSON: 'to save as one JSON file (base64 makes it about a third larger). Use "JSON — Selected items" to export part of the plant if it fails.',
+};
+
+/**
+ * Asks the user whether to go ahead with an export whose media exceeds
+ * LARGE_EXPORT_WARN_BYTES. Resolves true straight away (no prompt) when it
+ * doesn't. Shared by exportToZip() and the JSON exportData(), so both formats
+ * use the same threshold and wording.
+ *
+ * Side effect: closes the export progress modal before showing the prompt (the
+ * two would otherwise stack). A caller that continues reopens it.
+ *
+ * @param mediaBytes - Estimated original media size (estimateMediaBytes()).
+ * @param kind - Which export format, for the advice text.
+ * @returns true to proceed, false if the user cancelled.
+ */
+export async function confirmLargeExport(mediaBytes: number, kind: 'ZIP' | 'JSON'): Promise<boolean> {
+  if (mediaBytes <= LARGE_EXPORT_WARN_BYTES) return true;
+  hideExportProgress();
+  return confirm(
+    'Large export',
+    `This export contains about ${formatBytes(mediaBytes)} of photos and videos, which may be too large ` +
+    `for this device ${LARGE_EXPORT_ADVICE[kind]} Continue?`,
+    { yesLabel: 'Export', yesClass: 'btn-primary' }
+  );
+}
+
+/**
+ * Hands a just-generated export to the user and closes the progress modal.
+ * Building a ZIP takes long enough that the tap which started it no longer counts
+ * as a user gesture, and iOS then rejects navigator.share(). So when the share
+ * sheet will be used, the progress modal turns into a "ready — Save" prompt and
+ * the save runs from that fresh tap. Elsewhere the file is saved immediately.
+ * Resolves true once saved, false if the user closed the prompt.
+ */
+export async function deliverExport(blob: Blob, filename: string): Promise<boolean> {
+  const file = new File([blob], filename, { type: blob.type || 'application/octet-stream' });
+  if (!shouldShareFiles([file])) {
+    hideExportProgress();
+    return saveBlob(blob, filename);
+  }
+  if (!document.getElementById('export-progress-modal')) showExportProgress('');
+  const modal = document.querySelector('#export-progress-modal .export-progress-modal') as HTMLElement;
+  modal.innerHTML = `
+    <h3>Export ready</h3>
+    <p class="progress-text"></p>
+    <div class="export-ready-actions">
+      <button type="button" class="btn" data-act="close">Close</button>
+      <button type="button" class="btn btn-primary" data-act="save">Save</button>
+    </div>`;
+  (modal.querySelector('.progress-text') as HTMLElement).textContent = `${filename} (${formatBytes(blob.size)})`;
+  return new Promise(resolve => {
+    modal.querySelector('[data-act="close"]')!.addEventListener('click', () => {
+      hideExportProgress();
+      resolve(false);
+    });
+    modal.querySelector('[data-act="save"]')!.addEventListener('click', async () => {
+      try {
+        if (!(await saveBlob(blob, filename))) return; // share sheet dismissed — keep prompt open
+        hideExportProgress();
+        resolve(true);
+      } catch (err) {
+        hideExportProgress();
+        showToast('Could not save file: ' + errorMessage(err), 'error');
+        resolve(false);
+      }
+    });
+  });
+}
+
+/** Human-readable size, e.g. "12.3 MB". */
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+}
+
+/**
+ * Approximate bytes of media (original files only) across the given records,
+ * without loading any media: refs carry their `size`. Pre-v4 inline entries are
+ * sized from the Blob, lazy JSON-import entries from their recorded `size`, and
+ * base64 strings from their length (dataUrlDecodedSize).
+ */
+export function estimateMediaBytes(records: MediaFields[]): number {
+  return records.reduce((sum, rec) => sum + collectEntityMedia(rec).reduce((s: number, entry) => {
+    if (typeof entry === 'string') return s + dataUrlDecodedSize(entry);
+    if (isMediaRef(entry)) return s + (entry.damaged ? 0 : entry.size ?? 0);
+    // A lazy import entry's blob is base64 text, so prefer its recorded decoded size.
+    return s + ((entry as InlineMediaItem).size ?? entry.blob?.size ?? 0);
+  }, 0), 0);
 }
 
 export async function processArea(
@@ -789,31 +885,28 @@ export async function processArea(
   return processedCount;
 }
 
-// Returns { blob, ext } from either a legacy base64 string or a { blob, mimeType } media item.
-export function _mediaItemToExport(value: any): { blob: Blob, ext: string } {
-  if (typeof value === 'string') return { blob: base64ToBlob(value), ext: 'jpg' };
-  const ext = value.mimeType === 'video/mp4' ? 'mp4' : value.mimeType === 'video/quicktime' ? 'mov' : 'jpg';
-  return { blob: value.blob, ext };
-}
+/**
+ * Photos skipped by _exportMedia() during the current exportToZip() run because
+ * their bytes are unavailable — reset at the start of each export and reported in
+ * its completion toast. Module-scoped so processArea()'s signature stays unchanged.
+ */
+let _zipMissingMedia = 0;
 
-// Writes namedPhotos (object of arrays or legacy strings) and images array to a JSZip folder.
-export function _exportMedia(entity: DbRecord, photosFolder: any): void {
-  if (entity.namedPhotos) {
-    for (const [slotName, slotValue] of Object.entries(entity.namedPhotos)) {
-      const items = Array.isArray(slotValue) ? slotValue : (slotValue ? [slotValue] : []);
-      items.forEach((item: any, i: number) => {
-        const { blob, ext } = _mediaItemToExport(item);
-        const suffix = items.length > 1 ? `-${i + 1}` : '';
-        photosFolder.file(`${sanitizeFilename(slotName)}${suffix}.${ext}`, blob);
-      });
-    }
+/** File extension for one exported item (the stored thumbnail is never exported). */
+/**
+ * Writes a record's media (original files, loaded read-only from the `media`
+ * store) into a JSZip folder, named by mediaFileNames(). Returns how many items
+ * were unavailable.
+ */
+export async function _exportMedia(entity: MediaFields, photosFolder: any): Promise<number> {
+  const { images, slots } = await loadEntityMedia(entity, readMediaForExport);
+  let missing = 0;
+  for (const { item, name } of mediaFileNames(images, slots)) {
+    if (!item.blob || item.missing) { missing++; continue; }
+    photosFolder.file(name, item.blob);
   }
-  if (entity.images?.length) {
-    entity.images.forEach((item: any, i: number) => {
-      const { blob, ext } = _mediaItemToExport(item);
-      photosFolder.file(`${i + 1}.${ext}`, blob);
-    });
-  }
+  _zipMissingMedia += missing;
+  return missing;
 }
 
 export async function processPanel(panel: DbRecord, panelFolder: any): Promise<void> {
@@ -821,7 +914,7 @@ export async function processPanel(panel: DbRecord, panelFolder: any): Promise<v
   delete data.namedPhotos;
   delete data.images;
   panelFolder.file('data.json', JSON.stringify(data, null, 2));
-  _exportMedia(panel, panelFolder.folder('Photos'));
+  await _exportMedia(panel, panelFolder.folder('Photos'));
 }
 
 export async function processObject(item: DbRecord, itemFolder: any): Promise<void> {
@@ -829,7 +922,7 @@ export async function processObject(item: DbRecord, itemFolder: any): Promise<vo
   delete data.namedPhotos;
   delete data.images;
   itemFolder.file('data.json', JSON.stringify(data, null, 2));
-  _exportMedia(item, itemFolder.folder('photos'));
+  await _exportMedia(item, itemFolder.folder('photos'));
 }
 
 export function generateObjectFolderName(item: DbRecord, siblings: DbRecord[]): string {
@@ -848,22 +941,11 @@ export function generateObjectFolderName(item: DbRecord, siblings: DbRecord[]): 
   return finalName;
 }
 
-export function sanitizeFilename(name: string): string {
-  return name.replace(/[<>:"/\\|?*]/g, '_').replace(/\s+/g, ' ').trim();
-}
-
-export function base64ToBlob(base64: string): Blob {
-  const cleanBase64 = base64.replace(/^data:image\/[a-z]+;base64,/, '');
-  const byteCharacters = atob(cleanBase64);
-  const byteNumbers = new Array(byteCharacters.length);
-  for (let i = 0; i < byteCharacters.length; i++) {
-    byteNumbers[i] = byteCharacters.charCodeAt(i);
-  }
-  const byteArray = new Uint8Array(byteNumbers);
-  return new Blob([byteArray], { type: 'image/jpeg' });
-}
-
-export function showExportProgress(message: string): void {
+/**
+ * Shows the shared progress modal (export, import, and the photo-storage upgrade).
+ * @param title - Heading; defaults to the original export wording.
+ */
+export function showExportProgress(message: string, titleText: string = 'Exporting Data'): void {
   hideExportProgress();
 
   const backdrop = document.createElement('div');
@@ -873,7 +955,7 @@ export function showExportProgress(message: string): void {
   modal.className = 'export-progress-modal';
 
   const title = document.createElement('h3');
-  title.textContent = 'Exporting Data';
+  title.textContent = titleText;
 
   const progressBar = document.createElement('div');
   progressBar.className = 'progress-bar';
@@ -905,7 +987,8 @@ export function showExportProgress(message: string): void {
   document.body.appendChild(container);
 }
 
-export function updateProgress(current: number, total: number, message: string | null = null): void {
+/** Updates the progress modal. `unit` labels the count line ("3 / 20 photos"). */
+export function updateProgress(current: number, total: number, message: string | null = null, unit: string = 'sheets'): void {
   const container = document.getElementById('export-progress-modal');
   if (!container) return;
 
@@ -915,16 +998,80 @@ export function updateProgress(current: number, total: number, message: string |
 
   const percent = total > 0 ? (current / total) * 100 : 0;
   if (fill) fill.style.width = `${percent}%`;
-  if (count) count.textContent = `${current} / ${total} sheets`;
+  if (count) count.textContent = `${current} / ${total} ${unit}`;
 
   if (message && text) {
     text.textContent = message;
   }
 }
 
+/**
+ * Opens a chosen JSON export for "Import" or "Restore Photos from Backup":
+ * reads it with readJsonExportFile() (photos stay in the file, so large exports
+ * don't exhaust a phone's memory) behind a "Reading file…" progress bar.
+ * Both callers use this, so the invalid-file handling exists in one place.
+ *
+ * Side effects: shows the progress modal while reading and always closes it;
+ * toasts the reason when the file isn't usable.
+ *
+ * @param file - The file the user picked.
+ * @param title - Progress modal heading, e.g. "Importing Data".
+ * @returns The payload, or null if the file isn't valid JSON or isn't a Blueprint
+ *   export (already reported to the user). Other errors propagate to the caller.
+ */
+export async function openJsonExportFile(file: Blob, title: string): Promise<JsonExportPayload | null> {
+  const toMB = (bytes: number) => Math.round(bytes / (1024 * 1024) * 10) / 10; // one decimal, e.g. "12.5 / 310 MB"
+  showExportProgress('Reading file...', title);
+  try {
+    return await readJsonExportFile(file, {
+      onProgress: (done, total) => updateProgress(toMB(done), toMB(total), 'Reading file...', 'MB'),
+    });
+  } catch (err) {
+    if (err instanceof InvalidExportFileError) {
+      showToast(err.message, 'error');
+      return null;
+    }
+    throw err;
+  } finally {
+    hideExportProgress();
+  }
+}
+
 export function hideExportProgress(): void {
   const modal = document.getElementById('export-progress-modal');
   if (modal) modal.remove();
+}
+
+/**
+ * "Download All Photos": saves one record's photos/videos (original files) to the
+ * device's photo library — see saveMediaFilesToDevice(). Takes the *loaded* media
+ * (the detail panel's live state, which also covers photos added since it opened)
+ * so the Files are built synchronously and the tap's user gesture survives to
+ * navigator.share(). File names match the ZIP export's (mediaFileNames()).
+ */
+export async function downloadEntityMediaToDevice(
+  entityName: string,
+  media: { images: MediaItem[], namedPhotos: Record<string, MediaItem[]> },
+): Promise<void> {
+  const prefix = `${sanitizeFilename(entityName) || 'photo'} - `;
+  const named = mediaFileNames(media.images, Object.entries(media.namedPhotos), prefix);
+  const files = named
+    .filter(({ item }) => item.blob && !item.missing)
+    .map(({ item, name }) => new File([item.blob as Blob], name, { type: item.mimeType || (item.blob as Blob).type }));
+  const missing = named.length - files.length;
+  if (!files.length) {
+    showToast(named.length
+      ? 'These photos are unavailable on this device and cannot be downloaded.'
+      : 'No photos to download for this item.', 'error');
+    return;
+  }
+  try {
+    if (await saveMediaFilesToDevice(files) && missing) {
+      showToast(`${missing} unavailable photo(s) could not be included.`, 'error');
+    }
+  } catch (err) {
+    showToast('Photo download failed: ' + errorMessage(err), 'error');
+  }
 }
 
 // Make export functions globally available

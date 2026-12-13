@@ -88,5 +88,19 @@ export function findInvariantViolations(db: Snapshot): string[] {
     if (ids[store] && !ids[store].has(h.id)) errors.push(`editHistory[${i}] (${h.label}): record "${h.id}" no longer exists`);
   });
 
+  // Photo pointers (MediaRef, js/media.ts) must resolve to a row in the media
+  // store, unless already flagged damaged. Rows nothing points at are fine:
+  // collectOrphanMedia() reclaims them later by design.
+  const mediaIds = new Set((db.media || []).map(r => r.id));
+  const checkMedia = (where: string, v: unknown): void => {
+    if (Array.isArray(v)) { v.forEach((x, i) => checkMedia(`${where}[${i}]`, x)); return; }
+    if (!v || typeof v !== 'object') return;
+    const o = v as Record<string, unknown>;
+    if (typeof o.mediaId === 'string' && !o.damaged && !mediaIds.has(o.mediaId)) errors.push(`${where}: photo → missing media "${o.mediaId}"`);
+    for (const [k, x] of Object.entries(o)) checkMedia(`${where}.${k}`, x);
+  };
+  for (const store of ENTITY_STORES) for (const r of db[store] || []) checkMedia(label(store, r), r);
+  checkMedia('settings/checklistItems', (db.settings || []).find(s => s.id === 'checklistItems')?.value);
+
   return errors;
 }

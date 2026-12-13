@@ -9,7 +9,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
  * end-to-end below the UI; the race/regression cases from the review build
  * on it.
  */
-const { resetDb, fakeImageBlob } = await import('./test/idb-setup.js');
+const { resetDb, fakeMediaItem } = await import('./test/idb-setup.js');
 const { upsert, getById, getAll, getSetting, setSetting, remove, replaceStores } = await import('./db.js');
 const { validateSlotUniqueIp, validateUniqueIp } = await import('./operations.js');
 const { state, refreshAll } = await import('./state.js');
@@ -68,7 +68,7 @@ describe('detail-panel persistence against fake-indexeddb', () => {
   it('persistDetailMedia commits state.detailImages without touching other fields', async () => {
     const area = await upsert('areas', { name: 'Test Area', notes: 'keep me' });
     await refreshAll();
-    state.detailImages = [{ blob: fakeImageBlob('one'), mimeType: 'image/png' }];
+    state.detailImages = [fakeMediaItem('one')];
 
     await persistDetailMedia('areas', area.id as string);
 

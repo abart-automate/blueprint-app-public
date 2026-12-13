@@ -1,16 +1,18 @@
 import type { DbRecord } from '../db.js';
 import type { EntityConfig, EntityType, FieldDef, FormType } from '../entity-config.js';
 import type { EditHistoryEntry } from '../state.js';
-import type { NormalizedMediaItem } from '../utils.js';
+import type { MediaRef } from '../media.js';
 
 import { getAll, getById, setSetting, upsert } from '../db.js';
 import { remapSwitchPortSlots, withSlotUids } from '../integrity.js';
 import { ASSET_CLASS_NETWORK_PORTS, ASSIGN_STORE_MAP, CARD_TYPE_IO_TYPES, CARD_TYPE_NET_TYPES, CARD_TYPE_TERMINAL_TYPES, ENTITY, FORM_TYPE, ICON_BACK, ICON_CHEVRON, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_DUPLICATE, ICON_GRIP, ICON_RM, PLC_CARD_TYPE_FIELDS } from '../entity-config.js';
 import { confirm, el, refreshAll, showToast, state } from '../state.js';
-import { attachFieldEmptyToggle, buildDetailCompletenessHtml, buildEnumOptions, buildLegacyNetworkPortRow, buildRefOptions, debounce, entityIcon, esc, formatNetworkPortLabels, freshenMediaItems, getCardThumbSrc, getEffectiveFields, getEntityNetworkPorts, isSwitchAsset, itemTables, normalizeMediaItems, renumberSlots, resolveFieldOptions, resolveRefName, revokeBlobUrlsInContainer, sortByName } from '../utils.js';
+import { attachFieldEmptyToggle, buildDetailCompletenessHtml, buildEnumOptions, buildLegacyNetworkPortRow, buildRefOptions, debounce, esc, formatNetworkPortLabels, getEffectiveFields, getEntityNetworkPorts, isSwitchAsset, itemTables, renumberSlots, resolveFieldOptions, resolveRefName, sortByName } from '../utils.js';
+import { entityHasMedia, loadMedia, revokeBlobUrlsInContainer, toMediaRefs } from '../media.js';
 import { IO_SIGNAL_OPTS, IO_WIRING_OPTS, renderItemTableDetail, renderMediaGallery, renderMediaSlot, renderNetworkPortsTableDetail, renderPowerBusTableDetail, renderSwitchNetworksTableDetail, renderSwitchPortsTableDetail } from './tables.js';
 import { cascadePanelAreaToAssets, deleteItem, duplicateItem, validateRequiredFields, validateSlotUniqueIp, validateUniqueIp, validateUniqueName } from '../operations.js';
-import { cardHTML, closeDetail, openAssignOrCreate, openDetail, openSheet, openSlotDetail, openSlotForm, refreshHistoryUi } from '../app.js';
+import { downloadEntityMediaToDevice } from '../export.js';
+import { cardHTML, cardThumbHtml, closeDetail, openAssignOrCreate, openDetail, openSheet, openSlotDetail, openSlotForm, refreshHistoryUi } from '../app.js';
 /* ============================================================
    DETAIL VIEW RENDERERS
    Depends on: entity-config.js, state.js, utils.js, db.js, app.js (openDetail,
@@ -417,12 +419,13 @@ export async function renderEntityDetail(savedScroll: number): Promise<void> {
   state.detailMediaDirty = false;
   resetAutosaveSession();
 
-  // Load editable media state from the saved item
-  state.detailImages = normalizeMediaItems(item.images);
+  // Load editable media state from the `media` store. These Blobs come from
+  // insert-only rows, so they stay valid however often this record is rewritten.
+  state.detailImages = await loadMedia(item.images);
   state.detailNamedPhotos = {};
   if (cfg.requiredPhotoSlots) {
     for (const slot of cfg.requiredPhotoSlots) {
-      state.detailNamedPhotos[slot] = normalizeMediaItems(item.namedPhotos?.[slot]);
+      state.detailNamedPhotos[slot] = await loadMedia(item.namedPhotos?.[slot]);
     }
   }
 
@@ -526,8 +529,18 @@ export async function renderEntityDetail(savedScroll: number): Promise<void> {
   // Other media gallery placeholder
   let otherPhotosCard = '';
   if (!cfg.noImages) {
-    otherPhotosCard = buildCollapsibleCard('Other Media', `<div id="det-gallery" class="img-grid"></div>`, { expanded: true });
+    otherPhotosCard = buildCollapsibleCard(
+      'Other Media',
+      `<div id="det-gallery" class="img-grid"></div>`,
+      { expanded: true }
+    );
   }
+
+  // "Download All Photos" sits below both media cards since it covers both. The
+  // button itself is (re)built in the mounting block below by refreshDownloadButton().
+  const mediaDownloadSlot = (cfg.requiredPhotoSlots || !cfg.noImages)
+    ? `<div id="det-media-download" class="det-media-download"></div>`
+    : '';
 
   /* ------------------------------------------------------------------
      Switch/Router tables — editable inline via the parameterised renderers.
@@ -601,7 +614,7 @@ export async function renderEntityDetail(savedScroll: number): Promise<void> {
      ------------------------------------------------------------------ */
   // Revoke all blob URLs in the current detail panel before replacing its HTML.
   // Gallery <img>/<video> elements created by createMediaUrl() are tracked in _mediaUrls;
-  // child-section card thumbnails from getCardThumbSrc() are untracked. Both are destroyed
+  // child-section card thumbnails from hydrateMediaThumbs() are untracked. Both are destroyed
   // by the innerHTML replacement — without this call they accumulate on every Save re-render
   // and eventually exhaust the browser's per-page blob URL cap, breaking all thumbnails.
   revokeBlobUrlsInContainer(el.detail);
@@ -644,6 +657,7 @@ export async function renderEntityDetail(savedScroll: number): Promise<void> {
       ${physicalSectionCards}
       ${requiredPhotosCard}
       ${otherPhotosCard}
+      ${mediaDownloadSlot}
       ${childSections}
     </div>
   `;
@@ -712,6 +726,26 @@ export async function renderEntityDetail(savedScroll: number): Promise<void> {
      to a closed tab, and undo (editHistory) deliberately never covers
      images/namedPhotos, so there is nothing gained by delaying the write.
      ------------------------------------------------------------------ */
+  // Download All Photos button: re-evaluated on every gallery/slot re-render so it
+  // appears/disappears live and always saves the current media, including photos
+  // added since the panel opened.
+  const downloadContainer = document.getElementById('det-media-download');
+  const refreshDownloadButton = () => {
+    if (!downloadContainer) return;
+    downloadContainer.innerHTML = '';
+    const currentMedia = () => ({ images: state.detailImages, namedPhotos: state.detailNamedPhotos });
+    if (!entityHasMedia(currentMedia())) return;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'wiring-add-btn det-download-photos-btn';
+    btn.textContent = 'Download All Photos';
+    btn.addEventListener('click', () => {
+      const name = String(state.detailChanges.name ?? item.name ?? '');
+      void downloadEntityMediaToDevice(name, currentMedia());
+    });
+    downloadContainer.appendChild(btn);
+  };
+
   if (cfg.requiredPhotoSlots) {
     for (const slot of cfg.requiredPhotoSlots) {
       const slotId    = `det-slot-${slot.replace(/[^a-z0-9]/gi, '-').toLowerCase()}`;
@@ -719,10 +753,13 @@ export async function renderEntityDetail(savedScroll: number): Promise<void> {
       if (container) {
         // Self-referencing closure mirrors renderEntityForm's reSlot() pattern so
         // thumbnails appear immediately without waiting for a save round-trip.
-        const reSlot = () => renderMediaSlot(container, slot, state.detailNamedPhotos[slot], {
-          onAdd:    items => { state.detailNamedPhotos[slot].push(...items); reSlot(); void persistDetailMedia(type, id); },
-          onRemove: i     => { state.detailNamedPhotos[slot].splice(i, 1);   reSlot(); void persistDetailMedia(type, id); },
-        });
+        const reSlot = () => {
+          renderMediaSlot(container, slot, state.detailNamedPhotos[slot], {
+            onAdd:    items => { state.detailNamedPhotos[slot].push(...items); reSlot(); void persistDetailMedia(type, id); },
+            onRemove: i     => { state.detailNamedPhotos[slot].splice(i, 1);   reSlot(); void persistDetailMedia(type, id); },
+          });
+          refreshDownloadButton();
+        };
         reSlot();
       }
     }
@@ -732,13 +769,17 @@ export async function renderEntityDetail(savedScroll: number): Promise<void> {
     if (gallery) {
       // Self-referencing closure mirrors renderEntityForm's reGallery() pattern —
       // same reason: immediate thumbnail visibility without a save round-trip.
-      const reGallery = () => renderMediaGallery(gallery, state.detailImages, {
-        onAdd:    items => { state.detailImages.push(...items); reGallery(); void persistDetailMedia(type, id); },
-        onRemove: i     => { state.detailImages.splice(i, 1);  reGallery(); void persistDetailMedia(type, id); },
-      });
+      const reGallery = () => {
+        renderMediaGallery(gallery, state.detailImages, {
+          onAdd:    items => { state.detailImages.push(...items); reGallery(); void persistDetailMedia(type, id); },
+          onRemove: i     => { state.detailImages.splice(i, 1);  reGallery(); void persistDetailMedia(type, id); },
+        });
+        refreshDownloadButton();
+      };
       reGallery();
     }
   }
+  refreshDownloadButton();
 
   /* ------------------------------------------------------------------
      Wire all [data-edit-field] inputs (text, textarea, select, name input).
@@ -1052,12 +1093,7 @@ export function getSlotLinkedRacks(parentType: string, parentId: string): Array<
 }
 
 export function slotLinkedRackCardHTML(rack: any, slots: any[], contextNetworkId?: string): string {
-  const cfg = ENTITY.assets;
-  const firstMedia = rack.images?.[0] || (rack.namedPhotos && Object.values(rack.namedPhotos)[0]) || null;
-  const thumbSrc = getCardThumbSrc(firstMedia);
-  const thumb = thumbSrc
-    ? `<img class="card-thumb" src="${thumbSrc}" alt="">`
-    : `<div class="card-thumb-ph" style="color:${cfg.color};background:${cfg.bgColor}">${entityIcon('assets', 24)}</div>`;
+  const thumb = cardThumbHtml('assets', rack);
   const panelName = resolveRefName('panels', rack.panelId);
   const slotLines = slots.map(s => {
     const label = `Slot ${s.slotNumber}${s.name ? ` (${s.name})` : ''}`;
@@ -1287,11 +1323,11 @@ export function buildSlotDetailItem(rack: DbRecord, slotNumber: number): { updat
 }
 
 /**
- * Commits the detail panel's current media state (images + namedPhotos) to
- * IndexedDB immediately — called from the gallery/slot onAdd/onRemove
- * callbacks, independent of the text-field autosave debounce (see B3).
- * Re-normalizes state.detailImages/detailNamedPhotos from the freshened,
- * saved result so a later add doesn't re-freshen already-fresh blobs.
+ * Commits the detail panel's current media (images + namedPhotos) to IndexedDB
+ * immediately — called from the gallery/slot onAdd/onRemove callbacks,
+ * independent of the text-field autosave debounce (see B3). Only MediaRef
+ * pointers are written; the photo bytes were already stored by the picker
+ * (saveNewMedia), so state's loaded Blobs stay valid and need no reload.
  */
 export function persistDetailMedia(type: EntityType, id: string): Promise<void> {
   return enqueueDetailWrite(async () => {
@@ -1300,36 +1336,17 @@ export function persistDetailMedia(type: EntityType, id: string): Promise<void> 
     if (!item || session !== _sessionId) return;
     const cfg = ENTITY[type];
 
-    // Snapshot what this job writes. A later add/remove mutates the live arrays;
-    // that change gets its own queued job, so this one must not clobber it below.
-    const imagesSnap = [...state.detailImages];
-    const namedSnap: Record<string, NormalizedMediaItem[]> = Object.fromEntries(
-      Object.entries(state.detailNamedPhotos).map(([k, v]) => [k, [...v]])
-    );
-
-    const updatedItem: DbRecord = { ...item };
-    updatedItem.images = await freshenMediaItems(imagesSnap);
+    // Reads the live media state when the job runs (not when it was queued), so
+    // a burst of adds/removes converges on the latest state whatever the order.
+    const updatedItem: DbRecord = { ...item, images: toMediaRefs(state.detailImages) };
     if (cfg.requiredPhotoSlots) {
-      const freshNamedPhotos: Record<string, NormalizedMediaItem[]> = {};
-      for (const [slotKey, items] of Object.entries(namedSnap)) {
-        freshNamedPhotos[slotKey] = await freshenMediaItems(items);
+      const namedPhotos: Record<string, MediaRef[]> = {};
+      for (const [slotKey, items] of Object.entries(state.detailNamedPhotos)) {
+        namedPhotos[slotKey] = toMediaRefs(items);
       }
-      updatedItem.namedPhotos = freshNamedPhotos;
+      updatedItem.namedPhotos = namedPhotos;
     }
-
-    const saved = await persistDetailItem(type, updatedItem);
-
-    // Swap in the freshened items only if the panel still shows exactly what was saved.
-    if (session !== _sessionId) return;
-    const same = (a: unknown[], b: unknown[]) => a.length === b.length && a.every((x, i) => x === b[i]);
-    if (same(state.detailImages, imagesSnap)) state.detailImages = normalizeMediaItems(saved.images);
-    if (cfg.requiredPhotoSlots) {
-      for (const slotKey of cfg.requiredPhotoSlots) {
-        if (same(state.detailNamedPhotos[slotKey] || [], namedSnap[slotKey] || [])) {
-          state.detailNamedPhotos[slotKey] = normalizeMediaItems(saved.namedPhotos?.[slotKey]);
-        }
-      }
-    }
+    await persistDetailItem(type, updatedItem);
   });
 }
 

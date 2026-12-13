@@ -9,8 +9,8 @@ import type { Page } from '@playwright/test';
  * Keep DB_NAME / DB_VERSION / STORES in step with js/db.ts.
  */
 export const DB_NAME = 'PlantAssetDB';
-export const DB_VERSION = 3;
-export const STORES = ['areas', 'panels', 'power', 'safety', 'networks', 'assets', 'settings', 'partsLibrary'] as const;
+export const DB_VERSION = 4;
+export const STORES = ['areas', 'panels', 'power', 'safety', 'networks', 'assets', 'settings', 'partsLibrary', 'media'] as const;
 export type StoreName = typeof STORES[number];
 
 export type Rec = Record<string, any> & { id: string };

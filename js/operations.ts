@@ -1,16 +1,22 @@
 import type { DbRecord } from './db.js';
 import type { AssetChildLookup, EntityConfig, EntityType, FieldDef } from './entity-config.js';
-import type { NormalizedMediaItem } from './utils.js';
+import type { MediaFields, MediaRef, StoredMediaEntry } from './media.js';
+import type { JsonExportData, JsonExportRoot } from './json-format.js';
+import type { ExportRoot, ScopeSource } from './export-scope.js';
 
-import { getAll, getById, getSetting, remove, replaceStores, setSetting, upsert } from './db.js';
+import { ENTITY_STORES, getAll, getAllKeys, getById, getSetting, remove, removeMany, replaceStores, setSetting, upsert } from './db.js';
 import { ASSET_CLASS_NETWORK_PORTS, CARD_TYPE_IO_TYPES, CARD_TYPE_NET_TYPES, CARD_TYPE_TERMINAL_TYPES, ENTITY, FORM_TYPE, PLC_CARD_TYPE_FIELDS } from './entity-config.js';
 import { $, confirm, confirmThreeWay, el, promptInput, refreshAll, showToast, state } from './state.js';
-import { assertNever, base64ToMediaItem, freshenMediaItems, getEffectiveFields, isSwitchAsset, itemTables, renumberSlots, revokeAllMediaUrls } from './utils.js';
+import { assertNever, errorMessage, esc, getEffectiveFields, isSwitchAsset, itemTables, renumberSlots } from './utils.js';
+import { classifyMediaEntry, collectEntityMedia, countInlineEntries, importInlineMedia, isMediaRef, mapEntityMediaAsync, revokeAllMediaUrls, sanitizeFilename, toMediaRef, toMediaRefs } from './media.js';
+import { collectReferencedMediaIds } from './media-migration.js';
 import { flushPendingAutosave, renderDetail, resetAutosaveSession } from './renderers/detail.js';
 import { savePartsLibForm } from './parts-library.js';
 import { _closeDetailImmediate, closeDetail, closeSheet, loadEditHistory, openDetail, refreshHistoryUi, renderPage } from './app.js';
 import { stripDeletedRefs, withSlotUids } from './integrity.js';
-import { exportExcel, exportToZip } from './export.js';
+import { confirmLargeExport, deliverExport, estimateMediaBytes, exportExcel, exportToZip, formatBytes, hideExportProgress, openJsonExportFile, showExportProgress, updateProgress } from './export.js';
+import { buildJsonExportBlob, forEachMediaRecord, mapRowMediaRecords } from './json-format.js';
+import { collectExportScope, createExportScopeCollector } from './export-scope.js';
 import { processXlsxImport } from './import.js';
 import { mergeJsonImport } from './json-merge.js';
 /* ============================================================
@@ -308,13 +314,14 @@ export async function saveEntityForm(): Promise<void> {
   const missingField = validateRequiredFields(type, item);
   if (missingField) { showToast(`${missingField.label} is required`, 'error'); _field(`f-${missingField.key}`)?.focus(); return; }
 
-  item.images = await freshenMediaItems(state.formImages);
+  // Bytes were stored by the picker (saveNewMedia); the record holds refs only.
+  item.images = toMediaRefs(state.formImages);
   if (cfg.requiredPhotoSlots) {
-    const _freshNamedPhotos: Record<string, NormalizedMediaItem[]> = {};
-    for (const [_slot, _items] of Object.entries(state.formNamedPhotos)) {
-      _freshNamedPhotos[_slot] = await freshenMediaItems(_items);
+    const namedPhotos: Record<string, MediaRef[]> = {};
+    for (const [slot, items] of Object.entries(state.formNamedPhotos)) {
+      namedPhotos[slot] = toMediaRefs(items);
     }
-    item.namedPhotos = _freshNamedPhotos;
+    item.namedPhotos = namedPhotos;
   }
   for (const t of itemTables(type, item))
     item[t.key] = (state.formItemTables[t.key] || []).filter(r => r.terminal || r.label);
@@ -418,8 +425,6 @@ export async function cascadeDeleteItem(type: EntityType, id: string, deleted?: 
   deleted?.add(id);
 }
 
-const ENTITY_STORES: EntityType[] = ['areas', 'panels', 'power', 'safety', 'networks', 'assets'];
-
 /**
  * Removes every reference to the given (already-deleted) record ids from all
  * entity records (see stripDeletedRefs in js/integrity.ts) and drops their
@@ -460,6 +465,17 @@ export async function cascadePanelAreaToAssets(panelId: string, areaId: string |
  * any open sheet form — without saving. Used right before the whole database
  * is replaced or cleared, so nothing in flight can write into the new data.
  */
+/** Deletes the given media rows that no record or checklist item points at any more. */
+async function dropMediaNoLongerReferenced(candidateIds: string[]): Promise<void> {
+  if (!candidateIds.length) return;
+  try {
+    const referenced = await collectReferencedMediaIds();
+    await removeMany('media', candidateIds.filter(id => !referenced.has(id)));
+  } catch (err) {
+    console.warn('Media cleanup after import failed (collectOrphanMedia will retry):', err);
+  }
+}
+
 function _abandonOpenEdits(): void {
   resetAutosaveSession();
   if (state.detailType) _closeDetailImmediate();
@@ -478,7 +494,8 @@ export async function clearAllData(): Promise<void> {
   );
   if (!ok) return;
   _abandonOpenEdits();
-  await replaceStores(['areas', 'panels', 'power', 'safety', 'networks', 'assets', 'settings'], {});
+  // One transaction: every store (photos included) empties together, or none does.
+  await replaceStores([...ENTITY_STORES, 'settings', 'media'], {});
   revokeAllMediaUrls();
   await loadEditHistory(); // settings were cleared — drop the in-memory undo history too
   refreshHistoryUi();
@@ -500,43 +517,103 @@ export function _stripMediaAndSystemFields(entity: Record<string, any>, override
   return { ...rest, ...overrides };
 }
 
+/** One checkbox row in showChecklistDialog(). `value` is what the dialog resolves with when the row is ticked. */
+export interface ChecklistDialogItem<T> {
+  value: T,
+  label: string,
+  /** Small muted second line, e.g. the record's parent ("Area 1 / Panel 3"). */
+  subtitle?: string,
+  /** Coloured type chip shown before the label. */
+  badge?: { text: string, className: string },
+  checked?: boolean,
+}
+
+/** Options for showChecklistDialog(). */
+export interface ChecklistDialogOptions<T> {
+  title: string,
+  message: string,
+  /** Row sections; `title` adds a section heading. Empty sections are skipped. */
+  groups: Array<{ title?: string, items: ChecklistDialogItem<T>[] }>,
+  okLabel?: string,
+  /** Disable the OK button while nothing is ticked. */
+  requireSelection?: boolean,
+  /** Live summary line under the list, recomputed (as plain text) on every change. */
+  summarize?: (selected: T[]) => string,
+}
+
 /**
- * Shows a scrollable checklist of panel children for the user to select.
- * Appended to #app (position:relative) so the absolute overlay covers the full viewport.
- * Resolves with the selected subset array, or null if the user cancels.
+ * Scrollable checkbox dialog shared by "Duplicate panel" (choose children)
+ * and "JSON — Selected items" export (choose what to export). Appended to
+ * #app (position:relative) so the absolute overlay covers the full viewport.
+ * All labels are HTML-escaped, since they are user-entered record names.
+ * @returns The `value` of each ticked row in display order, or null if cancelled.
  */
-export function showChildSelector(children: Record<string, any>[]): Promise<Record<string, any>[] | null> {
-  const BADGE: Record<string, string> = { power: 'badge-power', safety: 'badge-safety', assets: 'badge-asset' };
+export function showChecklistDialog<T>(opts: ChecklistDialogOptions<T>): Promise<T[] | null> {
+  const groups = opts.groups.filter(g => g.items.length);
+  const items = groups.flatMap(g => g.items); // flat index ↔ checkbox value
+  let index = 0;
+  const rowHtml = (item: ChecklistDialogItem<T>) => `
+    <label class="child-selector-item">
+      <input type="checkbox" value="${index++}"${item.checked ? ' checked' : ''}>
+      ${item.badge ? `<span class="badge ${esc(item.badge.className)}">${esc(item.badge.text)}</span>` : ''}
+      <span class="child-selector-item-text">
+        <span>${esc(item.label)}</span>
+        ${item.subtitle ? `<span class="child-selector-item-sub">${esc(item.subtitle)}</span>` : ''}
+      </span>
+    </label>`;
+
   return new Promise(resolve => {
     const backdrop = document.createElement('div');
     backdrop.className = 'confirm-backdrop open';
     backdrop.innerHTML = `
       <div class="confirm-box confirm-box--wide">
-        <div class="confirm-title">Select items to duplicate</div>
-        <div class="confirm-msg">Uncheck any items to omit from the new panel:</div>
+        <div class="confirm-title">${esc(opts.title)}</div>
+        <div class="confirm-msg">${esc(opts.message)}</div>
         <div class="child-selector-list">
-          ${children.map((c, i) => `
-            <label class="child-selector-item">
-              <input type="checkbox" value="${i}" checked>
-              <span class="badge ${BADGE[c._store] || ''}">${c.typeLabel}</span>
-              <span>${c.name}</span>
-            </label>
+          ${groups.map(g => `
+            ${g.title ? `<div class="child-selector-group-title">${esc(g.title)}</div>` : ''}
+            ${g.items.map(rowHtml).join('')}
           `).join('')}
         </div>
+        ${opts.summarize ? '<div class="child-selector-summary"></div>' : ''}
         <div class="confirm-actions">
           <button class="btn btn-outline" data-action="cancel">Cancel</button>
-          <button class="btn btn-primary"  data-action="ok">Continue</button>
+          <button class="btn btn-primary"  data-action="ok">${esc(opts.okLabel ?? 'Continue')}</button>
         </div>
       </div>`;
     ($('app') as HTMLElement).appendChild(backdrop);
 
+    const okBtn = backdrop.querySelector('[data-action=ok]') as HTMLButtonElement;
+    const selected = () => [...backdrop.querySelectorAll('input[type=checkbox]:checked')]
+      .map(cb => items[parseInt((cb as HTMLInputElement).value)].value);
+    // Keep the summary line and the OK button's enabled state in step with the ticks.
+    const refresh = () => {
+      const chosen = selected();
+      if (opts.requireSelection) okBtn.disabled = chosen.length === 0;
+      const summary = backdrop.querySelector('.child-selector-summary');
+      if (summary && opts.summarize) summary.textContent = opts.summarize(chosen);
+    };
+    backdrop.addEventListener('change', refresh);
+    refresh();
+
     const cleanup = () => ($('app') as HTMLElement).removeChild(backdrop);
     (backdrop.querySelector('[data-action=cancel]') as HTMLElement).addEventListener('click', () => { cleanup(); resolve(null); });
-    (backdrop.querySelector('[data-action=ok]') as HTMLElement).addEventListener('click', () => {
-      const selected = [...backdrop.querySelectorAll('input[type=checkbox]:checked')]
-        .map(cb => children[parseInt((cb as HTMLInputElement).value)]);
-      cleanup(); resolve(selected);
-    });
+    okBtn.addEventListener('click', () => { const chosen = selected(); cleanup(); resolve(chosen); });
+  });
+}
+
+/**
+ * Shows the "Duplicate panel" child checklist (all ticked) on showChecklistDialog().
+ * @returns The selected subset of `children`, or null if the user cancels.
+ */
+export function showChildSelector(children: Record<string, any>[]): Promise<Record<string, any>[] | null> {
+  const BADGE: Record<string, string> = { power: 'badge-power', safety: 'badge-safety', assets: 'badge-asset' };
+  return showChecklistDialog({
+    title: 'Select items to duplicate',
+    message: 'Uncheck any items to omit from the new panel:',
+    groups: [{
+      items: children.map(c => ({ value: c, label: c.name, badge: { text: c.typeLabel, className: BADGE[c._store] || '' }, checked: true })),
+    }],
   });
 }
 
@@ -630,6 +707,15 @@ export async function showExportOptions(): Promise<void> {
               <div class="export-option-desc">Complete data in JSON format</div>
             </div>
           </button>
+          <button class="export-option" data-format="json-scoped">
+            <div class="export-option-icon">
+              <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+            </div>
+            <div class="export-option-text">
+              <div class="export-option-title">JSON — Selected items</div>
+              <div class="export-option-desc">Chosen areas, panels or assets plus everything they link to — for importing into another install</div>
+            </div>
+          </button>
           <button class="export-option" data-format="zip">
             <div class="export-option-icon">
               <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
@@ -670,6 +756,9 @@ export async function showExportOptions(): Promise<void> {
 
       if (format === 'json') {
         await exportData();
+      } else if (format === 'json-scoped') {
+        const roots = await showExportScopePicker();
+        if (roots) await exportData(roots);
       } else if (format === 'zip') {
         await exportToZip();
       } else if (format === 'excel') {
@@ -685,97 +774,147 @@ export async function showExportOptions(): Promise<void> {
    IMPORT / EXPORT WRAPPERS
    ============================================================ */
 
-export const _toArr = <T,>(v: T | T[] | undefined | null): T[] => Array.isArray(v) ? v : (v ? [v] : []);
-
-export async function _blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as string);
-    reader.onerror = reject;
-    reader.readAsDataURL(blob);
+/**
+ * Stores an imported record's photos and returns the record pointing at them.
+ * Each embedded photo is stored as a new `media` row (with a regenerated
+ * thumbnail) and replaced by its MediaRef. Embedded photos are base64 data URLs,
+ * or lazy entries from json-export-reader.ts, which are decoded here one at a
+ * time. The JSON export format is written by json-format.ts buildJsonExportBlob.
+ * Unreadable or empty data becomes a `damaged` ref (kept visible, restorable);
+ * refs from another device's database can't resolve here and are kept as damaged;
+ * anything else is dropped. Must run before the record itself is written.
+ */
+export async function _deserializeEntityMedia(
+  entity: Record<string, any>,
+  onPhoto?: (damaged: boolean) => void,
+): Promise<Record<string, any>> {
+  return mapEntityMediaAsync(entity, async (entry: StoredMediaEntry) => {
+    const kind = classifyMediaEntry(entry);
+    if (kind === 'invalid') return null;
+    if (kind === 'ref') return isMediaRef(entry) ? { ...toMediaRef(entry), damaged: true as const } : null;
+    const item = await importInlineMedia(entry as Exclude<StoredMediaEntry, MediaRef>);
+    onPhoto?.(Boolean(item.missing));
+    return toMediaRef(item);
   });
 }
 
-export async function _serializeEntityMedia(entity: Record<string, any>): Promise<Record<string, any>> {
-  const out = { ...entity };
-  if (out.images?.length) {
-    out.images = await Promise.all((out.images as any[]).map(async item => {
-      if (item?.blob instanceof Blob) return _blobToBase64(item.blob);
-      return item;
-    }));
-  }
-  if (out.namedPhotos) {
-    const slots: Record<string, any> = {};
-    for (const [slot, value] of Object.entries(out.namedPhotos)) {
-      slots[slot] = await Promise.all(_toArr<any>(value).map(async item => {
-        if (item?.blob instanceof Blob) return _blobToBase64(item.blob);
-        return item;
-      }));
-    }
-    out.namedPhotos = slots;
-  }
-  return out;
-}
-
-export function _deserializeEntityMedia(entity: Record<string, any>): Record<string, any> {
-  const out = { ...entity };
-  if (out.images) {
-    out.images = (out.images as any[])
-      .map(item => (typeof item === 'string' && item.startsWith('data:')) ? base64ToMediaItem(item) : item)
-      .filter(item => item?.blob instanceof Blob || typeof item === 'string');
-  }
-  if (out.namedPhotos) {
-    const slots: Record<string, any> = {};
-    for (const [slot, value] of Object.entries(out.namedPhotos)) {
-      slots[slot] = _toArr<any>(value)
-        .map(item => (typeof item === 'string' && item.startsWith('data:')) ? base64ToMediaItem(item) : item)
-        .filter(item => item?.blob instanceof Blob || typeof item === 'string');
-    }
-    out.namedPhotos = slots;
-  }
-  return out;
+/** Every entity record, by store, read from IndexedDB (the export's source of truth). */
+async function loadEntityRecords(): Promise<ScopeSource> {
+  const source = {} as ScopeSource;
+  for (const store of ENTITY_STORES) source[store] = await getAll(store);
+  return source;
 }
 
 /**
- * Exports all plant data to ZIP (with media) or XLSX. Prompts user to choose format.
+ * Download name for a JSON export: "<plant>-export-<date>.json", or for a
+ * "Selected items" export "<plant>-<first root>[-and-N-more]-export-<date>.json".
+ * Passed through sanitizeFilename(), the same rule the ZIP export uses.
  */
-export async function exportData(): Promise<void> {
+async function jsonExportFilename(roots?: JsonExportRoot[]): Promise<string> {
+  const plant = (await getSetting('plantName')) || 'plant';
+  const date = new Date().toISOString().slice(0, 10);
+  const subject = roots?.length
+    ? `-${roots[0].name || roots[0].store}${roots.length > 1 ? `-and-${roots.length - 1}-more` : ''}`
+    : '';
+  return sanitizeFilename(`${plant}${subject}-export-${date}.json`);
+}
+
+/**
+ * JSON export of the whole plant or, given `roots`, a "Selected items" subset
+ * (the roots plus everything they contain and link to; see export-scope.ts).
+ * The file is the v1 JSON format written by buildJsonExportBlob(), which streams
+ * photos in small chunks so large plants don't exhaust a phone's memory.
+ *
+ * A scoped file:
+ *   - carries no `settings`: the checklist and plant name belong to this plant
+ *     and shouldn't merge into another one;
+ *   - is tagged with `scope`, so the importer only offers Merge for it
+ *     (see processImportFile()).
+ *
+ * Side effects: may show the large-export prompt; shows the progress modal while
+ * encoding; hands the file to deliverExport() (download or iOS share sheet);
+ * toasts the outcome, including the real error message on failure.
+ *
+ * @param roots - Records ticked in showExportScopePicker(); omit for a full export.
+ */
+export async function exportData(roots?: ExportRoot[]): Promise<void> {
   try {
-    const stores = ['areas', 'panels', 'power', 'safety', 'networks', 'assets'] as const;
-    const payload = {
-      appName:    'blueprint',
-      version:    1,
-      exportedAt: new Date().toISOString(),
-      data:       {} as Record<string, any>,
-    };
-    for (const name of stores) {
-      const items = await getAll(name);
-      payload.data[name] = await Promise.all(items.map(_serializeEntityMedia));
+    const source = await loadEntityRecords();
+    const scope = roots?.length ? collectExportScope(roots, source) : null;
+    const data: JsonExportData = scope ? { ...scope.data } : { ...source, settings: await getAll('settings') };
+
+    // Size and count everything with media (entity records + checklist items) up front.
+    const mediaRecords: MediaFields[] = [];
+    forEachMediaRecord(data, record => mediaRecords.push(record));
+    if (!(await confirmLargeExport(estimateMediaBytes(mediaRecords), 'JSON'))) return;
+    const totalPhotos = mediaRecords.reduce((n, record) => n + collectEntityMedia(record).length, 0);
+
+    showExportProgress('Encoding photos...');
+    updateProgress(0, totalPhotos, null, 'photos'); // set the count line's unit before the first photo
+    let done = 0;
+
+    // Name each root for the file's `scope` tag and filename; roots deleted since being picked are dropped.
+    const scopeRoots: JsonExportRoot[] | undefined = scope ? (roots ?? []).flatMap(({ store, id }) => {
+      const record = source[store].find(r => r.id === id);
+      return record ? [{ store, id, name: String(record.name ?? '') }] : [];
+    }) : undefined;
+
+    const { blob, missing } = await buildJsonExportBlob(
+      data,
+      scopeRoots ? { scope: { roots: scopeRoots } } : {},
+      () => updateProgress(++done, totalPhotos, 'Encoding photos...', 'photos'),
+    );
+
+    if (await deliverExport(blob, await jsonExportFilename(scopeRoots))) {
+      showToast(missing
+        ? `Data exported — ${missing} unavailable photo(s) could not be included`
+        : 'Data exported successfully', 'success');
     }
-    // Checklist items may carry image blobs; serialize them the same way entity images are.
-    const settings = await getAll('settings');
-    payload.data.settings = await Promise.all(settings.map(async s =>
-      s.id === 'checklistItems'
-        ? { ...s, value: await Promise.all((s.value || [] as any[]).map(_serializeEntityMedia)) }
-        : s
-    ));
-
-    const plantName = (await getSetting('plantName')) || 'plant';
-    const dateStr   = new Date().toISOString().slice(0, 10);
-    const filename  = `${plantName.replace(/[^a-z0-9]/gi, '-')}-export-${dateStr}.json`;
-
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-    const url  = URL.createObjectURL(blob);
-    const a    = document.createElement('a');
-    a.href     = url;
-    a.download = filename;
-    a.click();
-    URL.revokeObjectURL(url);
-    showToast('Data exported successfully', 'success');
   } catch (err) {
     console.error('Export failed:', err);
-    showToast('Export failed', 'error');
+    hideExportProgress();
+    showToast('Export failed: ' + errorMessage(err), 'error');
   }
+}
+
+/**
+ * "JSON — Selected items": lets the user tick any Areas, Panels, Power,
+ * Safety Circuits, Networks or Assets to export. A live summary under the
+ * list shows what the export will actually contain, because ticking one panel
+ * also brings in everything inside it and every record it links to
+ * (collectExportScope()).
+ *
+ * Reads records from state.cache (refreshed first), which also gives each
+ * row's subtitle (its parent area/panel) through ENTITY[store].getSubtitle.
+ * @returns The ticked records as export roots, or null if cancelled.
+ */
+export async function showExportScopePicker(): Promise<ExportRoot[] | null> {
+  await refreshAll();
+  const source = Object.fromEntries(ENTITY_STORES.map(store => [store, state.cache[store] || []])) as ScopeSource;
+  const collect = createExportScopeCollector(source); // indexes once; reused on every tick
+
+  return showChecklistDialog<ExportRoot>({
+    title: 'Export selected items',
+    message: 'Tick what to export. Everything inside each choice, plus every record it links to ' +
+      '(networks, power, connected devices, its parent panel and area), is included automatically.',
+    groups: ENTITY_STORES.map(store => ({
+      title: ENTITY[store].plural,
+      items: source[store].map(record => ({
+        value: { store, id: record.id as string },
+        label: record.name || `Unnamed ${ENTITY[store].label}`,
+        subtitle: ENTITY[store].getSubtitle(record, state.refs) || undefined,
+      })),
+    })),
+    okLabel: 'Export',
+    requireSelection: true,
+    summarize: chosen => {
+      if (!chosen.length) return 'Nothing selected yet.';
+      const scope = collect(chosen);
+      const bytes = estimateMediaBytes(Object.values(scope.data).flat());
+      return `${scope.total} record${scope.total === 1 ? '' : 's'} (${scope.related} related) · ` +
+        (bytes ? `about ${formatBytes(bytes)} of photos` : 'no photos');
+    },
+  });
 }
 
 export function importData(): void {
@@ -790,22 +929,18 @@ export async function processImportFile(file: File): Promise<void> {
   }
 
   try {
-    const text = await file.text();
-    let payload;
-    try {
-      payload = JSON.parse(text);
-    } catch {
-      showToast('Invalid file: not valid JSON', 'error');
-      return;
-    }
+    // Reads and validates the WHOLE file before anything below can run. Replace
+    // All depends on this: a bad or truncated file must be rejected before
+    // clearStore() wipes the current data. Photos stay in the file as lazy
+    // entries and are decoded one at a time as they are stored.
+    const payload = await openJsonExportFile(file, 'Importing Data');
+    if (!payload) return; // not a usable export; the reason has been shown
 
-    if (
-      typeof payload !== 'object' || payload === null ||
-      payload.appName !== 'blueprint' ||
-      typeof payload.version !== 'number' ||
-      typeof payload.data !== 'object'
-    ) {
-      showToast('Invalid file: unrecognised format', 'error');
+    // A "Selected items" file holds only part of a plant. Replace All would
+    // delete everything else here, so Merge is the only option. (mergeJsonImport
+    // still asks before writing.)
+    if (payload.scope) {
+      await mergeJsonImport(payload);
       return;
     }
 
@@ -822,20 +957,36 @@ export async function processImportFile(file: File): Promise<void> {
       return;
     }
 
-    // Build the full replacement first; nothing is touched until it's ready.
-    const allStores = ['areas', 'panels', 'power', 'safety', 'networks', 'assets', 'settings'] as const;
+    // Build the full replacement first; no existing record is touched until it's
+    // ready. Photo bytes do go into the insert-only media store while decoding
+    // (that alters nothing already there); media rows that existed before are
+    // remembered so the ones the imported data no longer uses can be dropped
+    // after the swap. If the import fails, its new rows are orphans that
+    // collectOrphanMedia() reclaims later.
+    const allStores = [...ENTITY_STORES, 'settings'] as const;
     const replacement: Partial<Record<typeof allStores[number], DbRecord[]>> = {};
     let skipped = 0;
+    const priorMediaIds = await getAllKeys('media');
+    // Photos are decoded (for thumbnails) and stored one at a time — show progress.
+    // forEachMediaRecord covers entity rows and the checklist items inside settings.
+    let totalPhotos = 0;
+    forEachMediaRecord(payload.data, record => { totalPhotos += countInlineEntries(record); });
+    const progress = { done: 0, damaged: 0 };
+    const onPhoto = (damaged: boolean) => {
+      progress.done++;
+      if (damaged) progress.damaged++;
+      updateProgress(progress.done, totalPhotos, 'Importing photos...', 'photos');
+    };
+    if (totalPhotos) showExportProgress('Importing photos...', 'Importing Data');
     for (const name of allStores) {
       const items = payload.data[name];
       if (!Array.isArray(items)) continue;
       replacement[name] = [];
       for (const item of items) {
         try {
-          // Checklist items embed blobs in their value array; deserialize them specifically.
-          const toStore = (name === 'settings' && item.id === 'checklistItems')
-            ? { ...item, value: (item.value || []).map(_deserializeEntityMedia) }
-            : _deserializeEntityMedia(item);
+          // Stores each media-bearing record's photos (the row itself, or each
+          // checklist item inside the checklist setting) before queuing the row.
+          const toStore = await mapRowMediaRecords(name, item, record => _deserializeEntityMedia(record, onPhoto));
           replacement[name].push(toStore);
         } catch (e) {
           skipped++;
@@ -843,6 +994,7 @@ export async function processImportFile(file: File): Promise<void> {
         }
       }
     }
+    hideExportProgress();
 
     // The user chose to replace everything: abandon open edits (an edit pending
     // in the detail panel would otherwise autosave over the imported data), then
@@ -850,14 +1002,18 @@ export async function processImportFile(file: File): Promise<void> {
     _abandonOpenEdits();
     const result = await replaceStores([...allStores], replacement);
     skipped += result.skipped;
+    await dropMediaNoLongerReferenced(priorMediaIds);
     await loadEditHistory(); // the undo history now comes from the imported settings
     refreshHistoryUi();
 
     await refreshAll();
-    showToast(skipped ? `Data imported (${skipped} record${skipped > 1 ? 's' : ''} skipped)` : 'Data imported successfully', 'success');
+    const notes: string[] = [];
+    if (skipped) notes.push(`${skipped} record${skipped > 1 ? 's' : ''} skipped`);
+    if (progress.damaged) notes.push(`${progress.damaged} photo(s) in the file were unreadable`);
+    showToast(notes.length ? `Data imported — ${notes.join('; ')}` : 'Data imported successfully', notes.length ? 'error' : 'success');
     renderPage();
   } catch (err) {
     console.error('Import failed:', err);
-    showToast('Import failed: ' + (err instanceof Error ? err.message : String(err)), 'error');
+    showToast('Import failed: ' + errorMessage(err), 'error');
   }
 }

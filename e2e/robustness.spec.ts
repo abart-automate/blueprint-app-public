@@ -32,13 +32,13 @@ test.beforeEach(async ({ seedData }) => {
   await seedData(syntheticPlant);
 });
 
-test('double-clicking Save on a new record creates it once (#10)', async ({ app }) => {
+test('double-clicking Save in Quick Add creates the record once (#10)', async ({ app }) => {
   await app.locator('.nav-btn[data-page="areas"]').click();
-  await app.locator('#add-btn').click();
-  await app.locator('#f-name').fill('Test Area East');
-  await app.locator('#form-save').dblclick();
+  await app.locator('#add-btn').click(); // opens Quick Add with Areas preselected
+  await app.locator('#qa-body #f-name').fill('Test Area East');
+  await app.locator('#qa-save').dblclick();
 
-  await expect(app.locator('#form-sheet')).not.toHaveClass(/open/);
+  await expect(app.locator('#qa-modal')).not.toHaveClass(/open/);
   await expect.poll(async () => (await readStore(app, 'areas')).filter(a => a.name === 'Test Area East').length, POLL).toBe(1);
 });
 
@@ -62,6 +62,22 @@ test.describe('Replace All import (#11)', () => {
     await expect(app.locator('#history-badge')).toBeVisible();
     await importReplaceAll(app, imported);
     await expect(app.locator('#history-badge')).toBeHidden();
+  });
+
+  test('photos the imported data no longer uses are deleted; imported photos are stored and linked', async ({ app }) => {
+    // An existing photo row, referenced by the area that the import replaces.
+    await seed(app, {
+      media: [{ id: 'media-test-old', mimeType: 'image/png', size: 1, createdAt: '2026-01-01T00:00:00.000Z' } as Rec],
+      areas: [{ ...syntheticPlant.areas![0], images: [{ mediaId: 'media-test-old', mimeType: 'image/png' }] } as Rec],
+    });
+    const PNG_1PX_DATA_URL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+    await importReplaceAll(app, { areas: [{ id: IDS.area, name: 'Imported Area', images: [PNG_1PX_DATA_URL] } as Rec] });
+
+    const media = await readStore(app, 'media');
+    expect(media.map(m => m.id)).not.toContain('media-test-old');
+    const area = await readRecord(app, 'areas', IDS.area);
+    expect(area?.images).toHaveLength(1);
+    expect(media.map(m => m.id)).toEqual([area!.images[0].mediaId]); // the integrity check also verifies the link
   });
 });
 

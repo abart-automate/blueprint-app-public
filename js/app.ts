@@ -1,15 +1,17 @@
 import type { DbRecord } from './db.js';
 import type { EntityConfig, EntityType, FormType, RefFieldDef } from './entity-config.js';
-import type { ChecklistItem, ChecklistSubItem } from './utils.js';
+import type { ChecklistItem, ChecklistSubItem, LayoutMode } from './utils.js';
 
 import { getById, getSetting, setSetting, upsert } from './db.js';
 import { CARD_TYPE_NET_TYPES, ENTITY, FORM_TYPE, ICON_CHECK, ICON_CHEVRON, ICON_CIRCLE, ICON_NOTE, ICON_PLUS, ICON_RM, ICON_TRASH } from './entity-config.js';
 import { $, el, loadCache, refreshAll, showToast, state } from './state.js';
-import { base64ToMediaItem, buildLegacyNetworkPortRow, calcAreaCompleteness, calcChecklistAutoItems, calcCompleteness, calcPanelDevicesCompleteness, completenessColor, entityIcon, esc, formatNetworkPortLabels, formatRelativeTime, getCardThumbSrc, getEntityNetworkPorts, getLayoutMode, markFormMediaStart, resolveRefName, revokeAllMediaUrls, revokeBlobUrlsInContainer, revokeFormMediaUrls, sortByName } from './utils.js';
+import { buildLegacyNetworkPortRow, calcAreaCompleteness, calcChecklistAutoItems, calcCompleteness, calcPanelDevicesCompleteness, completenessColor, entityIcon, esc, formatNetworkPortLabels, formatRelativeTime, getEntityNetworkPorts, getLayoutMode, resolveRefName, sortByName } from './utils.js';
+import { getFirstMedia, isMediaRef, loadMedia, markFormMediaStart, revokeAllMediaUrls, revokeBlobUrlsInContainer, revokeFormMediaUrls, toMediaRefs } from './media.js';
 import { renderMediaGallery } from './renderers/tables.js';
 import { renderForm } from './renderers/form.js';
 import { enqueueDetailWrite, flushOrBlockPendingAutosave, flushPendingAutosave, renderDetail, resetAutosaveSession } from './renderers/detail.js';
 import { cascadePanelAreaToAssets, clearAllData, deleteItem, importData, showExportOptions } from './operations.js';
+import { restorePhotosFromBackup } from './media-restore.js';
 import { renderPartsLibraryPage } from './parts-library.js';
 /* ============================================================
    MAIN PAGE CONTROLLER
@@ -26,8 +28,8 @@ import { renderPartsLibraryPage } from './parts-library.js';
 
 /* esc, resolveRef, resolveRefName, getEffectiveFields, itemTables, getIpPrefix,
    calcCompleteness, calcArea/PanelDevicesCompleteness, buildDetailCompletenessHtml,
-   entityIcon, processMediaFile, base64ToMediaItem, createMediaUrl, revokeAllMediaUrls,
-   openMediaLightbox are defined in js/utils.js. */
+   entityIcon are defined in js/utils.js. Media processing and object-URL helpers
+   live in js/media.js; the fullscreen viewer in js/lightbox.js. */
 
 /* ============================================================
    BACK BUTTON / DETAIL PANEL
@@ -71,7 +73,7 @@ export function _closeDetailImmediate(): void {
   el.detail.classList.remove('open');
 
   // Revoke all blob URLs while el.detail DOM is still intact — must precede innerHTML = ''.
-  // revokeBlobUrlsInContainer catches untracked child-section URLs (from getCardThumbSrc,
+  // revokeBlobUrlsInContainer catches untracked child-section URLs (from hydrateMediaThumbs,
   // not in _mediaUrls) that revokeAllMediaUrls cannot reach. Placing both calls here —
   // before the layout branch — ensures desktop (immediate innerHTML = '') and mobile
   // (innerHTML = '' fires 300ms later in setTimeout) both operate on the live DOM.
@@ -100,7 +102,38 @@ export function _closeDetailImmediate(): void {
   state.detailSlotNumber = null;
   state.detailStack      = [];
   _clearDetailEditState();
-  setHeaderForPage(state.page);
+  syncHeader();
+}
+
+/**
+ * Re-applies layout-dependent DOM state when the responsive tier changes
+ * (rotation, window resize). Registered with initLayoutDetection() by init();
+ * called once at startup with prev = null.
+ *
+ * The CSS switches the detail panel between a slide-over overlay
+ * (mobile/tablet, shown via .open) and a permanent pane (desktop, always
+ * display:flex) — this keeps the panel's classes/content and the header in
+ * step with whichever mode is now active.
+ */
+export function applyLayoutTransition(prev: LayoutMode | null, next: LayoutMode): void {
+  const hasDetail = !!state.detailType;
+  el.detail.classList.remove('animating');
+  if (next === 'desktop') {
+    el.detail.classList.remove('open');
+    el.detail.style.display = 'flex';
+    if (!hasDetail) renderDetailPlaceholder();
+  } else if (prev === 'desktop' || prev === null) {
+    if (hasDetail) {
+      // Keep the selected item on screen as an overlay, without replaying the slide-in.
+      el.detail.style.display = 'flex';
+      el.detail.classList.add('open');
+    } else {
+      // Drop the desktop "Select an item" placeholder — the overlay is closed.
+      el.detail.style.display = 'none';
+      el.detail.innerHTML = '';
+    }
+  }
+  syncHeader();
 }
 
 /**
@@ -216,32 +249,19 @@ export async function openDetail(type: EntityType, id: string): Promise<void> {
   state.detailId   = id;
   renderDetail();
 
-  if (getLayoutMode() !== 'desktop') {
-    /* Mobile / tablet: slide the overlay panel in from the right. */
-    if (!wasOpen) {
-      el.detail.classList.remove('animating');
-      el.detail.style.display = 'flex';
-      requestAnimationFrame(() => {
-        requestAnimationFrame(() => el.detail.classList.add('open'));
-      });
-    }
-    /* Show header back button so users can exit the overlay. */
-    el.backBtn.style.visibility = 'visible';
-    el.addBtn.style.visibility  = 'hidden';
-    el.pageTitle.textContent    = ENTITY[type].label;
-  } else {
-    /* Desktop: panel is always visible in the right column.
-       Keep the page title and Add button in the header (back button is only
-       shown when there is a parent detail to pop back to). */
-    if (state.detailStack.length > 0) {
-      el.backBtn.style.visibility = 'visible';
-      el.addBtn.style.visibility  = 'hidden';
-    } else {
-      el.backBtn.style.visibility = 'hidden';
-      el.addBtn.style.visibility  = 'visible';
-    }
-    el.pageTitle.textContent = (ENTITY as Record<string, EntityConfig>)[state.page]?.plural || 'blueprint';
-  }
+  if (!wasOpen) _slideDetailIn();
+  syncHeader();
+}
+
+/**
+ * Mobile/tablet: slides the overlay detail panel in from the right.
+ * Desktop: no-op — the pane is a permanent column and already visible.
+ */
+function _slideDetailIn(): void {
+  if (getLayoutMode() === 'desktop') return;
+  el.detail.classList.remove('animating');
+  el.detail.style.display = 'flex';
+  requestAnimationFrame(() => requestAnimationFrame(() => el.detail.classList.add('open')));
 }
 
 /**
@@ -261,9 +281,7 @@ export async function closeDetail(): Promise<void> {
     state.detailId         = prev.id;
     state.detailSlotNumber = prev.slotNumber ?? null;
     renderDetail();
-    el.pageTitle.textContent = prev.type === FORM_TYPE.PLC_SLOT
-      ? `Slot ${prev.slotNumber}`
-      : ENTITY[prev.type as EntityType].label;
+    syncHeader();
     return;
   }
 
@@ -284,22 +302,21 @@ export async function closeDetail(): Promise<void> {
  * @param type   - Entity store name
  * @param id   - Entity id to edit; null for new
  * @param preset - Pre-fill values: { field, value } or { copyFrom: item }
+ * Async because existing media is loaded from the `media` store before the form renders.
  */
-export function openSheet(type: EntityType, id: string | null = null, preset: Record<string, any> | null = null): void {
+export async function openSheet(type: EntityType, id: string | null = null, preset: Record<string, any> | null = null): Promise<void> {
+  const existing = id ? state.refs[type]?.[id] : (preset?.copyFrom || null);
+  // Load media first so a quick Save can never write the form's media as empty.
+  const formImages = await loadMedia(existing?.images);
+  const formNamedPhotos: typeof state.formNamedPhotos = {};
+  for (const [slot, value] of Object.entries(existing?.namedPhotos || {})) {
+    formNamedPhotos[slot] = await loadMedia(value as any);
+  }
   state.formType   = type;
   state.formId     = id;
   state.formPreset = preset;
-  const existing = id ? state.refs[type]?.[id] : (preset?.copyFrom || null);
-  // Normalize legacy single-item or base64 string media to Array<{blob,mimeType}>.
-  state.formImages = (existing?.images || []).map(
-    (x: any) => (typeof x === 'string' ? base64ToMediaItem(x) : x)
-  );
-  state.formNamedPhotos = Object.fromEntries(
-    Object.entries(existing?.namedPhotos || {}).map(([k, v]) => {
-      const arr = Array.isArray(v) ? v : (v ? [v] : []);
-      return [k, arr.map((x: any) => (typeof x === 'string' ? base64ToMediaItem(x) : x))];
-    })
-  );
+  state.formImages = formImages;
+  state.formNamedPhotos = formNamedPhotos;
   state.formItemTables = {};
   const cfg = ENTITY[type];
   for (const t of [...(cfg.itemTables || []), ...Object.values(cfg.classItemTables || {}).flat()])
@@ -394,17 +411,8 @@ export async function openSlotDetail(rackId: string, slotNumber: number): Promis
   state.detailSlotNumber = slotNumber;
   renderDetail();
 
-  if (getLayoutMode() !== 'desktop') {
-    if (!wasOpen) {
-      el.detail.classList.remove('animating');
-      el.detail.style.display = 'flex';
-      requestAnimationFrame(() => requestAnimationFrame(() => el.detail.classList.add('open')));
-    }
-  }
-  /* Back button is always shown when navigating into a slot (stack is non-empty). */
-  el.backBtn.style.visibility = 'visible';
-  el.addBtn.style.visibility  = 'hidden';
-  el.pageTitle.textContent    = `Slot ${slotNumber}`;
+  if (!wasOpen) _slideDetailIn();
+  syncHeader();
 }
 
 export async function openAssignOrCreate(childType: EntityType, parentField: string, parentId: string): Promise<void> {
@@ -500,7 +508,7 @@ export async function navigate(page: string): Promise<void> {
   if (state.formType) closeSheet();
   state.page = page;
   window.location.hash = page;
-  setHeaderForPage(page);
+  syncHeader();
   document.querySelectorAll('.nav-btn').forEach(b => {
     const btn = b as HTMLElement;
     btn.classList.toggle('active', btn.dataset.page === page);
@@ -508,31 +516,38 @@ export async function navigate(page: string): Promise<void> {
   renderPage();
 }
 
-export function setHeaderForPage(page: string): void {
-  if (page === 'home') {
-    el.pageTitle.textContent   = 'blueprint';
-    el.backBtn.style.visibility = 'hidden';
-    el.addBtn.style.visibility  = 'hidden';
-  } else if (page === 'checklist') {
-    el.pageTitle.textContent   = 'Checklist';
-    el.backBtn.style.visibility = 'hidden';
-    el.addBtn.style.visibility  = 'hidden';
-  } else if (page === 'parts-library') {
-    el.pageTitle.textContent   = 'Parts Library';
-    el.backBtn.style.visibility = 'hidden';
-    el.addBtn.style.visibility  = 'hidden';
-  } else {
-    el.pageTitle.textContent   = (ENTITY as Record<string, EntityConfig>)[page].plural;
-    el.backBtn.style.visibility = 'hidden';
-    el.addBtn.style.visibility  = 'visible';
-  }
+function pageTitle(page: string): string {
+  if (page === 'home')          return 'blueprint';
+  if (page === 'checklist')     return 'Checklist';
+  if (page === 'parts-library') return 'Parts Library';
+  return (ENTITY as Record<string, EntityConfig>)[page]?.plural || 'blueprint';
+}
+
+/**
+ * Derives the header (title, Back, Add) from state + layout — the only place
+ * that sets them, so every path (open/close/drill-down/navigate/rotate)
+ * agrees on one rule set:
+ *  - Detail shown as an overlay (mobile/tablet), or a drilled-in child on
+ *    desktop → Back visible, Add hidden.
+ *  - Otherwise → Add visible, Back hidden.
+ *  - Title names the detail only while it covers the list (overlay); on
+ *    desktop the list stays visible, so the title stays on the page.
+ */
+export function syncHeader(): void {
+  const overlay  = !!state.detailType && getLayoutMode() !== 'desktop';
+  const showBack = overlay || state.detailStack.length > 0;
+  el.backBtn.style.visibility = showBack ? 'visible' : 'hidden';
+  el.addBtn.style.visibility  = showBack ? 'hidden'  : 'visible';
+  el.pageTitle.textContent = !overlay ? pageTitle(state.page)
+    : state.detailType === FORM_TYPE.PLC_SLOT ? `Slot ${state.detailSlotNumber}`
+    : ENTITY[state.detailType as EntityType].label;
 }
 
 /* ============================================================
    RECENT CHANGES (detail-panel autosave undo history — B4)
    The toggle button + dropdown panel live in el.header, independent of
    state.page/state.detailStack (Risk 8) — unlike backBtn/addBtn above,
-   nothing here is touched by openDetail/closeDetail/setHeaderForPage.
+   nothing here is touched by syncHeader().
    ============================================================ */
 
 /** Mirrors the open/close pattern already used for #home-stats-toggle (_statsExpanded). */
@@ -659,7 +674,7 @@ export const PAGE_RENDERERS = {
 /** Re-renders the current page based on state.page. */
 export async function renderPage(): Promise<void> {
   // Revoke any blob URLs from the outgoing page's card list before replacing el.main.
-  // getCardThumbSrc() creates untracked URLs invisible to revokeAllMediaUrls(); they must
+  // hydrateMediaThumbs() creates untracked URLs invisible to revokeAllMediaUrls(); they must
   // be explicitly revoked here on every page navigation to prevent accumulation toward the
   // per-page blob URL cap.
   revokeBlobUrlsInContainer(el.main);
@@ -782,6 +797,10 @@ export async function renderHome(): Promise<void> {
           <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>
           Clear All Data
         </button>
+        <button class="btn btn-outline home-data-btn-full" id="home-restore-photos-btn" title="Replace unavailable photos with the copies in a JSON export">
+          <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+          Restore Photos from Backup
+        </button>
       </div>
     </div>
     <div class="home-footer">
@@ -806,6 +825,7 @@ export async function renderHome(): Promise<void> {
   el.main.querySelector('#home-export-btn')?.addEventListener('click', showExportOptions);
   el.main.querySelector('#home-import-btn')?.addEventListener('click', importData);
   el.main.querySelector('#home-clear-btn')?.addEventListener('click', clearAllData);
+  el.main.querySelector('#home-restore-photos-btn')?.addEventListener('click', () => void restorePhotosFromBackup());
   if (showInstall) {
     el.main.querySelector('#home-install-btn')?.addEventListener('click', async () => {
       if (!state.deferredInstallPrompt) return;
@@ -987,16 +1007,18 @@ export async function bindChecklistEvents(customItems?: any[]): Promise<void> {
     const wrap = container.querySelector(`#checklist-media-${item.id}`) as HTMLElement | null;
     if (!wrap) return;
 
-    // Reads latest item state from DB so blob references stay current after add/remove.
+    // Reads the latest refs from the DB so the gallery reflects every add/remove.
     const refreshGallery = async () => {
       const latest = (await getSetting('checklistItems')) || [];
       const cur = latest.find((i: any) => i.id === item.id) || item;
-      renderMediaGallery(wrap, cur.images || [], {
-        onAdd: async (newMedia: any[]) => {
+      // Refs in the setting, bytes in the `media` store: indices of the loaded list
+      // line up with the stored array (loadMedia preserves order and count).
+      renderMediaGallery(wrap, await loadMedia(cur.images), {
+        onAdd: async newMedia => {
           const updated = (await getSetting('checklistItems')) || [];
           const idx = updated.findIndex((i: any) => i.id === item.id);
           if (idx === -1) return;
-          updated[idx].images = [...(updated[idx].images || []), ...newMedia];
+          updated[idx].images = [...(updated[idx].images || []), ...toMediaRefs(newMedia)];
           await setSetting('checklistItems', updated);
           const btn = container.querySelector(`.checklist-detail-btn[data-cid="${item.id}"]`);
           if (btn) btn.classList.add('has-detail');
@@ -1180,7 +1202,7 @@ export async function renderList(type: EntityType, opts: { preFilter?: (item: Db
 
   const render = () => {
     // Revoke outgoing card thumbnail blob URLs before replacing the card list.
-    // getCardThumbSrc() creates intentionally untracked URLs; they must be explicitly
+    // hydrateMediaThumbs() creates intentionally untracked URLs; they must be explicitly
     // revoked on every re-render to prevent unbounded accumulation toward the per-page
     // blob URL cap. Covers both the empty-state and populated-state branches below.
     revokeBlobUrlsInContainer(list);
@@ -1267,6 +1289,21 @@ export function _cardCountsHtml(item: DbRecord, cfg: EntityConfig): string {
     </div>` : '';
 }
 
+/**
+ * List-card thumbnail: the entity-type icon placeholder, upgraded to the record's
+ * first photo thumbnail by hydrateMediaThumbs(). The resulting <img> uses an
+ * untracked object URL — callers revoke it with revokeBlobUrlsInContainer()
+ * before replacing the card list.
+ */
+export function cardThumbHtml(type: EntityType, item: DbRecord): string {
+  const cfg = ENTITY[type];
+  const first = getFirstMedia(item);
+  // The icon placeholder carries data-media-id; hydrateMediaThumbs() (media.ts)
+  // swaps it for the stored thumbnail once loaded, or leaves the icon if missing.
+  const mediaAttr = isMediaRef(first) ? ` data-media-id="${esc(first.mediaId)}"` : '';
+  return `<div class="card-thumb-ph"${mediaAttr} style="color:${cfg.color};background:${cfg.bgColor}">${entityIcon(type, 24)}</div>`;
+}
+
 export function cardHTML(type: EntityType, item: DbRecord, { contextNetworkId }: { contextNetworkId?: string } = {}): string {
   const cfg  = ENTITY[type];
   const classLine = type === 'assets' && item.assetClass
@@ -1274,11 +1311,7 @@ export function cardHTML(type: EntityType, item: DbRecord, { contextNetworkId }:
     : '';
   const locationLine = _cardLocationLine(type, item, cfg);
   const networkLine  = _cardNetworkLine(type, item, contextNetworkId);
-  const firstMedia = item.images?.[0] || (item.namedPhotos && Object.values(item.namedPhotos)[0]) || null;
-  const thumbSrc = getCardThumbSrc(firstMedia);
-  const thumb = thumbSrc
-    ? `<img class="card-thumb" src="${thumbSrc}" alt="">`
-    : `<div class="card-thumb-ph" style="color:${cfg.color};background:${cfg.bgColor}">${entityIcon(type, 24)}</div>`;
+  const thumb = cardThumbHtml(type, item);
   const countsHtml = _cardCountsHtml(item, cfg);
 
   const trashIcon = ICON_TRASH;

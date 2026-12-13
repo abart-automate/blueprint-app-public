@@ -3,51 +3,12 @@ import type { EntityType, EnumFieldDef, FieldDef, ItemTableDef } from './entity-
 
 import { ENTITY } from './entity-config.js';
 import { state } from './state.js';
-import { renderDetailPlaceholder } from './app.js';
+import { isUsableMediaEntry } from './media.js';
 /* ============================================================
    UTILITIES
    Pure helper functions with no side effects beyond what they
    explicitly return or render. Depends on: state, ENTITY.
    ============================================================ */
-
-/**
- * The 3 shapes a stored media value can be found in, historically:
- *   - A raw base64 data-URL string (oldest format, pre-blob storage).
- *   - A { blob, mimeType } item (current format) — carries an optional
- *     `_legacySrc?: undefined` so it unions cleanly with the normalized
- *     legacy shape below (same object shape either way; only base64 strings
- *     actually change shape during normalization).
- *   - An array of either of the above (namedPhotos slots, and the
- *     "Other Media" gallery, both support multiple items per field).
- * normalizeMediaItems() is the one sanctioned entry point that turns any of
- * these into a uniform NormalizedMediaItem[] — every other module should
- * consume its output, not this raw union, directly.
- */
-export type BlobMediaItem = { blob: Blob, mimeType: string, _legacySrc?: undefined };
-export type LegacyBase64MediaItem = string;
-export type RawMediaItem = BlobMediaItem | LegacyBase64MediaItem;
-export type StoredMediaValue = RawMediaItem | RawMediaItem[] | undefined | null;
-
-/**
- * The shape a legacy base64 RawMediaItem is normalized into by
- * normalizeMediaItems() — downstream code never branches on typeof again.
- */
-export type NormalizedLegacyItem = { _legacySrc: string, mimeType: string, blob?: undefined };
-export type NormalizedMediaItem = BlobMediaItem | NormalizedLegacyItem;
-
-/**
- * Some call sites (e.g. getCardThumbSrc, used for both freshly-uploaded and
- * already-normalized items) legitimately see either raw or normalized shapes.
- */
-export type MediaItemLike = RawMediaItem | NormalizedMediaItem;
-export type AnyMediaValue = MediaItemLike | MediaItemLike[] | undefined | null;
-
-/* ---- MEDIA TYPE CONSTANTS ---- */
-
-export const ACCEPTED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
-export const ACCEPTED_VIDEO_TYPES = ['video/mp4','video/quicktime'];
-export const ACCEPTED_MEDIA_TYPES = [...ACCEPTED_IMAGE_TYPES, ...ACCEPTED_VIDEO_TYPES];
-export const ACCEPTED_MEDIA_ACCEPT = ACCEPTED_MEDIA_TYPES.join(',');
 
 /* ---- EXHAUSTIVENESS CHECK ---- */
 
@@ -60,6 +21,18 @@ export const ACCEPTED_MEDIA_ACCEPT = ACCEPTED_MEDIA_TYPES.join(',');
  */
 export function assertNever(value: never): never {
   throw new Error(`Unhandled case: ${JSON.stringify(value)}`);
+}
+
+/* ---- ERROR MESSAGES ---- */
+
+/**
+ * Human-readable text for a caught value of unknown type: `Error.message` for an
+ * Error, otherwise its string form (a rejected promise can carry anything).
+ * Every user-facing failure toast goes through this so the real cause is shown,
+ * rather than each call site repeating the `instanceof Error` check.
+ */
+export function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 /* ---- HTML ESCAPING ---- */
@@ -255,8 +228,9 @@ export function calcCompleteness(type: EntityType, item: Record<string, any>): n
   if (cfg.requiredPhotoSlots) {
     for (const slot of cfg.requiredPhotoSlots) {
       total++;
+      // A photo whose bytes were lost (damaged ref) doesn't count as captured.
       const sv = item.namedPhotos?.[slot];
-      if (Array.isArray(sv) ? sv.length > 0 : !!sv) filled++;
+      if ((Array.isArray(sv) ? sv : sv ? [sv] : []).some(isUsableMediaEntry)) filled++;
     }
   }
   for (const t of itemTables(type, item)) {
@@ -379,223 +353,55 @@ export function entityIcon(type: string, size: number = 22): string {
   return icons[type] || '';
 }
 
-/* ---- MEDIA PROCESSING ---- */
-
-/**
- * Validates file type and returns { blob, mimeType }.
- * Images are resized to max 1400px and re-encoded as JPEG blobs.
- * Throws a user-readable Error for unsupported types.
- */
-export async function processMediaFile(file: File): Promise<BlobMediaItem> {
-  if (!ACCEPTED_MEDIA_TYPES.includes(file.type)) {
-    throw new Error(
-      `Unsupported file: ${file.name} (${file.type || 'unknown type'})\n` +
-      `Accepted images: JPEG, PNG, WebP\nAccepted videos: MP4, MOV`
-    );
-  }
-  if (ACCEPTED_VIDEO_TYPES.includes(file.type)) {
-    return { blob: file, mimeType: file.type };
-  }
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = reject;
-    reader.onload = e => {
-      const img = new Image();
-      img.onerror = reject;
-      img.onload = () => {
-        const maxPx = 1400;
-        const scale = Math.min(1, maxPx / Math.max(img.width, img.height));
-        const w = Math.round(img.width  * scale);
-        const h = Math.round(img.height * scale);
-        const canvas = document.createElement('canvas');
-        canvas.width = w; canvas.height = h;
-        (canvas.getContext('2d') as CanvasRenderingContext2D).drawImage(img, 0, 0, w, h);
-        canvas.toBlob(blob => {
-          if (blob) resolve({ blob, mimeType: 'image/jpeg' });
-          else reject(new Error(`Failed to encode image: ${file.name}`));
-        }, 'image/jpeg', 0.82);
-      };
-      img.src = e.target?.result as string;
-    };
-    reader.readAsDataURL(file);
-  });
-}
-
-/**
- * Converts a legacy base64 data URL to a { blob, mimeType } media item.
- */
-export function base64ToMediaItem(dataUrl: string): BlobMediaItem {
-  const [header, b64] = dataUrl.split(',');
-  const mimeType = (header.match(/:(.*?);/) || [])[1] || 'image/jpeg';
-  const bytes = atob(b64);
-  const arr = new Uint8Array(bytes.length);
-  for (let i = 0; i < bytes.length; i++) arr[i] = bytes.charCodeAt(i);
-  return { blob: new Blob([arr], { type: mimeType }), mimeType };
-}
-
-/* ---- OBJECT URL LIFECYCLE ---- */
-
-export const _mediaUrls: string[] = [];
-// Index into _mediaUrls where the current form session's URLs begin.
-// Set by markFormMediaStart() each time a sheet form opens so that
-// revokeFormMediaUrls() can revoke only form-specific entries, leaving
-// detail-panel blob URLs intact for the still-visible detail panel.
-export let _formMediaStart = 0;
-
-/**
- * Creates and tracks a blob object URL. Call revokeAllMediaUrls() when done.
- * If mediaItem has a _legacySrc (base64 string), returns it directly without creating a URL.
- */
-export function createMediaUrl(mediaItem: NormalizedMediaItem): string {
-  if (!('blob' in mediaItem) || !mediaItem.blob) return mediaItem._legacySrc ?? '';
-  const url = URL.createObjectURL(mediaItem.blob);
-  _mediaUrls.push(url);
-  return url;
-}
-
-// Revoke a single tracked blob URL and remove it from the pool.
-// Call this before discarding an <img>/<video> that used createMediaUrl() so the
-// pool does not grow unboundedly when a gallery is re-rendered on every add/remove.
-/**
- * Revoking an already-revoked or untracked URL is a safe no-op.
- */
-export function revokeTrackedMediaUrl(url: string): void {
-  const i = _mediaUrls.indexOf(url);
-  if (i !== -1) _mediaUrls.splice(i, 1);
-  URL.revokeObjectURL(url);
-}
-
-/**
- * Revoke all blob URLs currently referenced by <img>/<video> elements inside containerEl.
- * Call this immediately before any innerHTML assignment that destroys blob-src elements.
- * Safe for both tracked URLs (removed from _mediaUrls pool + revoked) and untracked URLs
- * such as those from getCardThumbSrc() (URL.revokeObjectURL called directly; no pool op).
- */
-export function revokeBlobUrlsInContainer(containerEl: Element): void {
-  containerEl.querySelectorAll('img[src^="blob:"], video[src^="blob:"]').forEach(el => {
-    revokeTrackedMediaUrl((el as HTMLImageElement | HTMLVideoElement).src);
-  });
-}
-
-// Records the pool boundary just before a sheet form opens.
-// Any URLs pushed to _mediaUrls after this point belong to the form session.
-export function markFormMediaStart(): void {
-  _formMediaStart = _mediaUrls.length;
-}
-
-// Revoke only blob URLs created since the last markFormMediaStart() call.
-// Detail-panel blob URLs (added before the form opened) are left intact so
-// thumbnails in the still-visible detail panel are not invalidated.
-export function revokeFormMediaUrls(): void {
-  _mediaUrls.splice(_formMediaStart).forEach(u => URL.revokeObjectURL(u));
-}
-
-// Revoke every tracked blob URL — call when the detail panel closes or all data is cleared.
-export function revokeAllMediaUrls(): void {
-  _mediaUrls.forEach(u => URL.revokeObjectURL(u));
-  _mediaUrls.length = 0;
-  _formMediaStart = 0;
-}
-
-/**
- * Returns a displayable src string for use in card thumbnail <img> elements.
- * Handles legacy base64 strings, new {blob,mimeType} items, and arrays (namedPhotos slots).
- * Object URLs created here are untracked — acceptable for short-lived card list renders.
- */
-export function getCardThumbSrc(mediaValue: AnyMediaValue): string | null {
-  const item = Array.isArray(mediaValue) ? mediaValue[0] : mediaValue;
-  if (!item) return null;
-  if (typeof item === 'string') return item;
-  if (item._legacySrc) return item._legacySrc;
-  if (item.mimeType?.startsWith('video/')) return null;
-  if (!item.blob) return null;
-  return URL.createObjectURL(item.blob);
-}
-
-/**
- * Normalises a stored media value into NormalizedMediaItem[].
- * Handles: undefined, legacy base64 string, single blob item, or array of either.
- */
-export function normalizeMediaItems(value: StoredMediaValue): NormalizedMediaItem[] {
-  if (!value) return [];
-  const arr = Array.isArray(value) ? value : [value];
-  return arr.map(x => (typeof x === 'string' ? { _legacySrc: x, mimeType: 'image/jpeg' } : x));
-}
-
-/**
- * Converts IDB-backed blobs to fresh in-memory blobs before writing back to IndexedDB.
- * WebKit/Safari cannot reliably re-store blobs retrieved from IndexedDB via structured
- * clone — they write back as zero-byte blobs, causing broken thumbnails after a
- * close-and-reopen cycle. Reading via arrayBuffer() + new Blob() produces a true
- * in-memory copy that the structured clone algorithm handles correctly.
- */
-export async function freshenMediaItems(items: NormalizedMediaItem[] | undefined | null): Promise<NormalizedMediaItem[]> {
-  if (!items?.length) return [];
-  return Promise.all(items.map(async mi => {
-    if (!mi?.blob || mi._legacySrc) return mi;
-    try {
-      const buf = await mi.blob.arrayBuffer();
-      return { ...mi, blob: new Blob([buf], { type: mi.blob.type || mi.mimeType }) };
-    } catch {
-      return mi;
-    }
-  }));
-}
-
 /* ---- RESPONSIVE LAYOUT DETECTION ---- */
 
 /**
- * Returns the current responsive tier based on window.innerWidth.
+ * Media queries defining the responsive tiers — the single JS source of truth.
+ * The CSS @media blocks in style.css MUST use exactly the same query text
+ * (search for "LAYOUT_QUERY" there).
  *
- * 'mobile'  → < 768 px  Current single-column overlay behaviour unchanged.
- * 'tablet'  → 768–1199 px  Icon-only sidebar; detail slides in as right overlay.
- * 'desktop' → ≥ 1200 px  Three-column layout; detail is a permanent side pane.
- *
- * These thresholds mirror the CSS @media breakpoints in style.css.
+ * 'mobile'  → portrait phones: bottom nav, detail slides over the list.
+ * 'tablet'  → ≥ 768 px, OR any short landscape viewport (a phone on its side):
+ *             icon-only sidebar; detail slides in as a right overlay.
+ * 'desktop' → ≥ 1200 px: three-column layout; detail is a permanent side pane.
  */
-export function getLayoutMode(): 'mobile' | 'tablet' | 'desktop' {
-  if (window.innerWidth >= 1200) return 'desktop';
-  if (window.innerWidth >= 768)  return 'tablet';
+export const LAYOUT_QUERY = {
+  desktop: '(min-width: 1200px)',
+  tablet:  '(min-width: 768px), (orientation: landscape) and (max-height: 500px)',
+} as const;
+
+export type LayoutMode = 'mobile' | 'tablet' | 'desktop';
+
+/** Returns the current responsive tier (see LAYOUT_QUERY). */
+export function getLayoutMode(): LayoutMode {
+  if (window.matchMedia(LAYOUT_QUERY.desktop).matches) return 'desktop';
+  if (window.matchMedia(LAYOUT_QUERY.tablet).matches)  return 'tablet';
   return 'mobile';
 }
 
 /**
  * Stamps the current layout mode on document.body as a data-layout attribute
- * so both CSS (body[data-layout="desktop"] selectors) and JS can branch on it
- * without duplicating the breakpoint numbers.
- *
- * Also initialises the desktop detail pane if we are already on a wide
- * viewport at page load (before the user clicks any entity card).
- *
- * Called once from init() and re-evaluates on every window resize (debounced
- * to 100 ms to avoid thrashing layout during continuous drag).
+ * and calls `onChange(prev, next)` — once immediately (prev = null) and again
+ * whenever the tier changes (rotation, window resize, split-screen). Listens to
+ * the LAYOUT_QUERY media queries themselves rather than `resize`, so it fires
+ * exactly when the CSS switches layouts and never in between.
  */
-export function initLayoutDetection(): void {
-  function applyLayout() {
-    const mode = getLayoutMode();
-    document.body.dataset.layout = mode;
+export function initLayoutDetection(onChange: (prev: LayoutMode | null, next: LayoutMode) => void): void {
+  let current = getLayoutMode();
+  document.body.dataset.layout = current;
+  onChange(null, current);
 
-    if (mode === 'desktop') {
-      /* On desktop the detail pane is always visible.  If nothing is
-         currently selected, show the empty-state placeholder.
-         renderDetailPlaceholder lives in app.js (loaded after utils.js). */
-      const panel = document.getElementById('detail-panel');
-      if (panel) {
-        panel.style.display = 'flex';
-        if (!panel.innerHTML.trim() && typeof renderDetailPlaceholder === 'function') {
-          renderDetailPlaceholder();
-        }
-      }
-    }
+  const apply = () => {
+    const next = getLayoutMode();
+    if (next === current) return;
+    const prev = current;
+    current = next;
+    document.body.dataset.layout = next;
+    onChange(prev, next);
+  };
+  for (const q of Object.values(LAYOUT_QUERY)) {
+    window.matchMedia(q).addEventListener('change', apply);
   }
-
-  applyLayout();
-
-  let _resizeTimer: ReturnType<typeof setTimeout> | undefined;
-  window.addEventListener('resize', () => {
-    clearTimeout(_resizeTimer);
-    _resizeTimer = setTimeout(applyLayout, 100);
-  });
 }
 
 /* ---- DEBOUNCE ---- */
@@ -603,8 +409,7 @@ export function initLayoutDetection(): void {
 /**
  * A debounced wrapper around `fn`. Calling it resets a `ms`-long timer;
  * `fn` only actually runs once no further calls arrive within that window.
- * Unlike the one-off inline debounce in initLayoutDetection() above, this is
- * a reusable, exported primitive with explicit `cancel()`/`flush()` escape
+ * A reusable, exported primitive with explicit `cancel()`/`flush()` escape
  * hatches — needed by the detail-panel autosave (js/renderers/detail.js),
  * which must be able to abort a pending tick (panel closed) or force it to
  * run immediately (navigating away with a pending edit).
@@ -712,52 +517,4 @@ export function attachFieldEmptyToggle(container: Element, inputSel: string, cha
     const f = ((e.target as Element | null)?.closest(changeSel) ?? null) as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | null;
     if (f) f.classList.toggle('field-empty', !f.value);
   });
-}
-
-/* ---- LIGHTBOX ---- */
-
-/**
- * Opens a fullscreen lightbox for an image or video media item.
- * Accepts { blob, mimeType } or a legacy { _legacySrc } item.
- */
-export function openMediaLightbox(mediaItem: NormalizedMediaItem): void {
-  let lb = document.querySelector('.lightbox') as HTMLElement | null;
-  if (!lb) {
-    lb = document.createElement('div');
-    lb.className = 'lightbox';
-    const closeBtn = document.createElement('button');
-    closeBtn.className = 'lightbox-close';
-    closeBtn.textContent = '✕';
-    closeBtn.onclick = () => _closeLightbox(lb as HTMLElement);
-    lb.onclick = e => { if (e.target === lb) _closeLightbox(lb as HTMLElement); };
-    lb.appendChild(closeBtn);
-    (document.querySelector('#app') as Element).appendChild(lb);
-  }
-  // Revoke the outgoing lightbox blob URL before replacing it — the lightbox lives in #app,
-  // not inside el.detail, so revokeBlobUrlsInContainer(el.detail) never reaches it.
-  revokeBlobUrlsInContainer(lb);
-  lb.querySelectorAll('img, video').forEach(el => el.remove());
-
-  const src = createMediaUrl(mediaItem);
-  const isVideo = mediaItem.mimeType?.startsWith('video/');
-  if (isVideo) {
-    const video = document.createElement('video');
-    video.src = src;
-    video.controls = true;
-    video.autoplay = true;
-    lb.insertBefore(video, lb.firstChild);
-  } else {
-    const img = document.createElement('img');
-    img.src = src;
-    lb.insertBefore(img, lb.firstChild);
-  }
-  lb.classList.add('open');
-}
-
-export function _closeLightbox(lb: HTMLElement): void {
-  const video = lb.querySelector('video');
-  if (video) video.pause();
-  // Revoke blob URL before removing the element from DOM.
-  revokeBlobUrlsInContainer(lb);
-  lb.remove();
 }

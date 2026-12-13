@@ -4,7 +4,7 @@ import type { EntityType } from './entity-config.js';
 import { getAll, getById, setSetting, upsert } from './db.js';
 import { ASSIGN_STORE_MAP, ENTITY } from './entity-config.js';
 import { confirm, refreshAll, showToast } from './state.js';
-import { renumberSlots } from './utils.js';
+import { errorMessage, renumberSlots } from './utils.js';
 import { renderPage } from './app.js';
 import { REF_FIELD_MAP, prettifyKey } from './export.js';
 // XLSX Import Module for Blueprint App
@@ -92,7 +92,7 @@ export async function processXlsxImport(file: File): Promise<void> {
 
   } catch (err) {
     console.error('XLSX import failed:', err);
-    showToast('Import failed: ' + (err instanceof Error ? err.message : String(err)), 'error');
+    showToast('Import failed: ' + errorMessage(err), 'error');
   }
 }
 
