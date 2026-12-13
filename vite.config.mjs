@@ -10,6 +10,11 @@ export default defineConfig({
   build: {
     target: 'es2022',
   },
+  // Vitest: unit + fake-indexeddb integration tests only. Playwright specs
+  // live in e2e/ and run via `npm run test:e2e`, never under Vitest.
+  test: {
+    include: ['js/**/*.test.ts'],
+  },
   plugins: [
     VitePWA({
       // Our own hand-written sw.js (see that file for why: a specific

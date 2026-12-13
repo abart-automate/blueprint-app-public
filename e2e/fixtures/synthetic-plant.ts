@@ -1,0 +1,45 @@
+import type { Dataset } from '../helpers/db.js';
+
+/**
+ * Small, entirely fictional plant dataset for e2e tests. No real site,
+ * equipment, network or personal data — keep it that way: names use the
+ * "Test" prefix and IPs come from the RFC 5737 documentation range
+ * (192.0.2.0/24), which is never routable.
+ *
+ * Fixed ids make assertions readable; timestamps are fixed so diffs are stable.
+ */
+const T = '2026-01-01T00:00:00.000Z';
+const stamp = { createdAt: T, updatedAt: T };
+
+export const IDS = {
+  area: 'area-test-1',
+  area2: 'area-test-2',
+  panel: 'panel-test-1',
+  power: 'power-test-1',
+  network: 'network-test-1',
+  hmi: 'asset-test-hmi',
+} as const;
+
+export const syntheticPlant: Dataset = {
+  areas: [
+    { id: IDS.area,  name: 'Test Area North', ...stamp },
+    { id: IDS.area2, name: 'Test Area South', ...stamp },
+  ],
+  panels: [
+    { id: IDS.panel, name: 'Test Panel 1', areaId: IDS.area, ...stamp },
+  ],
+  power: [
+    { id: IDS.power, name: 'Test Power 1', panelId: IDS.panel, ...stamp },
+  ],
+  networks: [
+    { id: IDS.network, name: 'Test Network 1', ...stamp },
+  ],
+  assets: [
+    {
+      id: IDS.hmi, name: 'Test HMI 1', assetClass: 'HMI',
+      areaId: IDS.area, panelId: IDS.panel,
+      networkPorts: [{ portNumber: 1, networkId: IDS.network, ipAddress: '192.0.2.10' }],
+      ...stamp,
+    },
+  ],
+};
