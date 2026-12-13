@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { withSlotUids, remapSwitchPortSlots, stripDeletedRefs } from './integrity.js';
+import { mergeMediaChanges, withSlotUids, remapSwitchPortSlots, stripDeletedRefs } from './integrity.js';
 
 describe('withSlotUids', () => {
   it('keeps existing uids and mints missing ones', () => {
@@ -74,5 +74,32 @@ describe('stripDeletedRefs', () => {
       { slotNumber: 1, powerBus: [{ refId: 'keep' }] },
       { slotNumber: 2, name: 'untouched' },
     ]);
+  });
+});
+
+describe('mergeMediaChanges', () => {
+  const r = (mediaId: string) => ({ mediaId, mimeType: 'image/png' });
+
+  it("keeps another tab's addition when this panel adds a photo", () => {
+    expect(mergeMediaChanges([r('a'), r('other')], ['a'], [r('a'), r('mine')]).map(m => m.mediaId))
+      .toEqual(['a', 'other', 'mine']);
+  });
+
+  it('drops a photo removed here, and only that one', () => {
+    expect(mergeMediaChanges([r('a'), r('b'), r('other')], ['a', 'b'], [r('b')]).map(m => m.mediaId))
+      .toEqual(['b', 'other']);
+  });
+
+  it('does not bring back a photo another tab removed', () => {
+    expect(mergeMediaChanges([r('b')], ['a', 'b'], [r('a'), r('b'), r('mine')]).map(m => m.mediaId))
+      .toEqual(['b', 'mine']);
+  });
+
+  it('with nothing stored yet, writes the local additions', () => {
+    expect(mergeMediaChanges(undefined, [], [r('x'), r('y')]).map(m => m.mediaId)).toEqual(['x', 'y']);
+  });
+
+  it('never duplicates a photo already stored', () => {
+    expect(mergeMediaChanges([r('x')], [], [r('x')]).map(m => m.mediaId)).toEqual(['x']);
   });
 });

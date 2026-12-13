@@ -226,7 +226,13 @@
             // then would throw away whatever the user just started typing.
             if (refreshing || !hadController) return;
             refreshing = true;
-            window.location.reload();
+            // Let the app save an edit still inside its autosave delay first
+            // (js/events.ts sets __beforeAppReload); never wait more than 3 s.
+            var save = window.__beforeAppReload ? window.__beforeAppReload() : null;
+            var timeout = new Promise(function (r) { setTimeout(r, 3000); });
+            Promise.race([Promise.resolve(save), timeout])
+              .catch(function () {})
+              .then(function () { window.location.reload(); });
           });
 
           // A long-open tab never re-checks on its own otherwise (the browser's

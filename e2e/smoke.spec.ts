@@ -1,6 +1,6 @@
 import { test, expect } from './fixtures.js';
-import type { Page } from '@playwright/test';
-import { readRecord, waitForAppReady } from './helpers/db.js';
+import { readRecord } from './helpers/db.js';
+import { waitForSwSettled } from './helpers/sw.js';
 import { syntheticPlant, IDS } from './fixtures/synthetic-plant.js';
 
 /**
@@ -16,16 +16,6 @@ test.describe('boot', () => {
   // an artifact of blocking, not an app bug.) Each test has its own fresh
   // context, so no SW cache carries over between tests.
   test.use({ serviceWorkers: 'allow' });
-
-  /** Waits until the service worker controls the page and any reload it caused has settled. */
-  async function waitForSwSettled(page: Page): Promise<void> {
-    await expect.poll(async () => {
-      try { return await page.evaluate(() => !!navigator.serviceWorker.controller); }
-      catch { return false; } // context destroyed mid-reload — try again
-    }, { timeout: 10_000 }).toBe(true);
-    await page.waitForLoadState('load');
-    await waitForAppReady(page);
-  }
 
   test('boots on an empty database without console errors', async ({ page }) => {
     const errors: string[] = [];

@@ -4,7 +4,7 @@ import type { EditHistoryEntry } from '../state.js';
 import type { MediaRef } from '../media.js';
 
 import { getAll, getById, setSetting, upsert } from '../db.js';
-import { remapSwitchPortSlots, withSlotUids } from '../integrity.js';
+import { mergeMediaChanges, remapSwitchPortSlots, withSlotUids } from '../integrity.js';
 import { ASSET_CLASS_NETWORK_PORTS, ASSIGN_STORE_MAP, CARD_TYPE_IO_TYPES, CARD_TYPE_NET_TYPES, CARD_TYPE_TERMINAL_TYPES, ENTITY, FORM_TYPE, ICON_BACK, ICON_CHEVRON, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_DUPLICATE, ICON_GRIP, ICON_RM, PLC_CARD_TYPE_FIELDS } from '../entity-config.js';
 import { confirm, el, refreshAll, showToast, state } from '../state.js';
 import { attachFieldEmptyToggle, buildDetailCompletenessHtml, buildEnumOptions, buildLegacyNetworkPortRow, buildRefOptions, debounce, esc, formatNetworkPortLabels, getEffectiveFields, getEntityNetworkPorts, isSwitchAsset, itemTables, renumberSlots, resolveFieldOptions, resolveRefName, sortByName } from '../utils.js';
@@ -428,6 +428,7 @@ export async function renderEntityDetail(savedScroll: number): Promise<void> {
       state.detailNamedPhotos[slot] = await loadMedia(item.namedPhotos?.[slot]);
     }
   }
+  _mediaBaseline = snapshotMediaIds();
 
   // Load editable wiring table state from the saved item
   state.detailItemTables = {};
@@ -1329,6 +1330,20 @@ export function buildSlotDetailItem(rack: DbRecord, slotNumber: number): { updat
  * pointers are written; the photo bytes were already stored by the picker
  * (saveNewMedia), so state's loaded Blobs stay valid and need no reload.
  */
+/**
+ * mediaIds the detail panel showed when it loaded, or when its last photo
+ * change was saved. persistDetailMedia() saves the difference from this, so
+ * photos another tab added to the same record meanwhile are not overwritten.
+ */
+let _mediaBaseline: { images: string[], named: Record<string, string[]> } = { images: [], named: {} };
+
+function snapshotMediaIds(): typeof _mediaBaseline {
+  return {
+    images: state.detailImages.map(m => m.mediaId),
+    named: Object.fromEntries(Object.entries(state.detailNamedPhotos).map(([k, v]) => [k, v.map(m => m.mediaId)])),
+  };
+}
+
 export function persistDetailMedia(type: EntityType, id: string): Promise<void> {
   return enqueueDetailWrite(async () => {
     const session = _sessionId;
@@ -1337,16 +1352,23 @@ export function persistDetailMedia(type: EntityType, id: string): Promise<void> 
     const cfg = ENTITY[type];
 
     // Reads the live media state when the job runs (not when it was queued), so
-    // a burst of adds/removes converges on the latest state whatever the order.
-    const updatedItem: DbRecord = { ...item, images: toMediaRefs(state.detailImages) };
+    // a burst of adds/removes converges on the latest state whatever the order;
+    // and applies only this panel's changes to the list as stored now.
+    const baseline = _mediaBaseline;
+    const updatedItem: DbRecord = {
+      ...item,
+      images: mergeMediaChanges<MediaRef>(item.images, baseline.images, toMediaRefs(state.detailImages)),
+    };
     if (cfg.requiredPhotoSlots) {
-      const namedPhotos: Record<string, MediaRef[]> = {};
+      const namedPhotos: Record<string, MediaRef[]> = { ...(item.namedPhotos || {}) };
       for (const [slotKey, items] of Object.entries(state.detailNamedPhotos)) {
-        namedPhotos[slotKey] = toMediaRefs(items);
+        namedPhotos[slotKey] = mergeMediaChanges<MediaRef>(item.namedPhotos?.[slotKey], baseline.named[slotKey] || [], toMediaRefs(items));
       }
       updatedItem.namedPhotos = namedPhotos;
     }
+    const localNow = snapshotMediaIds();
     await persistDetailItem(type, updatedItem);
+    if (session === _sessionId) _mediaBaseline = localNow;
   });
 }
 

@@ -8,6 +8,7 @@ import { wireEvents } from './events.js';
 import { applyLayoutTransition, loadEditHistory, navigate, renderHome, renderPage } from './app.js';
 import { hideExportProgress, showExportProgress, updateProgress } from './export.js';
 import { initMediaThumbHydration } from './media.js';
+import { flushOrBlockPendingAutosave } from './renderers/detail.js';
 import { collectOrphanMedia, migrateInlineMedia } from './media-migration.js';
 /* ============================================================
    INIT & PWA LIFECYCLE
@@ -220,7 +221,10 @@ export function initUpdateBanner(e: CustomEvent): void {
     '<button id="update-now-btn">Update Now</button>' +
     '</div>';
   (document.getElementById('app-header') as HTMLElement).before(banner);
-  (document.getElementById('update-now-btn') as HTMLElement).onclick = function () {
+  (document.getElementById('update-now-btn') as HTMLElement).onclick = async function () {
+    // Save (or, if invalid, let the user fix/discard) an edit still inside the
+    // autosave delay before the update reloads the page.
+    if (!(await flushOrBlockPendingAutosave())) return;
     // Send consent to the waiting worker; the actual reload happens via the
     // 'controllerchange' listener in index.html once it activates. Re-read
     // reg.waiting at click time (not a captured reference) in case state has

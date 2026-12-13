@@ -5,11 +5,19 @@ import { $, el, state } from './state.js';
 import { processImportFile, saveForm } from './operations.js';
 import { closeDetail, closeSheet, initDetailResizeHandle, navigate, openSheet, toggleHistoryPanel } from './app.js';
 import { closeQuickAdd, openQuickAdd, saveQuickAdd } from './renderers/quick-add.js';
+import { flushPendingAutosave } from './renderers/detail.js';
 /* ============================================================
    EVENT WIRING
    Depends on: state.js, app.js (navigate, openSheet, closeDetail,
    closeSheet, saveForm, toggleHistoryPanel), operations.js (processImportFile)
    ============================================================ */
+
+declare global {
+  interface Window {
+    /** Called by index.html's service-worker script before an update reload. */
+    __beforeAppReload?: () => Promise<void>;
+  }
+}
 
 export function wireEvents(): void {
   // Bottom nav — navigate is async; fire-and-forget is intentional here
@@ -55,6 +63,17 @@ export function wireEvents(): void {
       e.returnValue = '';
     }
   });
+
+  // Save a pending edit the moment the page may be going away, not 1.1 s later:
+  // a backgrounded mobile PWA (app switch, screen lock) can be killed by the OS
+  // without any further event. Invalid edits are left pending, as everywhere.
+  const flushNow = () => { if (state.hasPendingAutosave) void flushPendingAutosave(); };
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushNow(); });
+  window.addEventListener('pagehide', flushNow);
+
+  // index.html's service-worker script reloads the page when an update takes
+  // control (after "Update Now" here or in another tab); it waits on this first.
+  window.__beforeAppReload = async () => { await flushPendingAutosave(); };
 
   // Hash change
   window.addEventListener('hashchange', () => {

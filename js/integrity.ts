@@ -115,3 +115,30 @@ export function stripDeletedRefs(rec: DbRecord, deleted: Set<string>): DbRecord 
 
   return out;
 }
+
+/**
+ * Applies one panel's photo changes to the photo list as stored now, rather
+ * than overwriting it: another tab may have added or removed photos on the
+ * same record since this panel loaded it.
+ *   - `stored`    the record's list as read just now (MediaRef pointers).
+ *   - `baseline`  mediaIds this panel showed when it loaded / last saved.
+ *   - `local`     what this panel shows now.
+ * Photos removed here (in baseline, not in local) are dropped; photos added
+ * here (in local, not in baseline) are appended. Everything else in `stored`
+ * — including other tabs' additions — is kept in its stored order.
+ */
+export function mergeMediaChanges<R extends { mediaId?: string }>(
+  stored: readonly R[] | undefined,
+  baseline: readonly string[],
+  local: readonly R[],
+): R[] {
+  const before = new Set(baseline);
+  const now = new Set(local.map(m => m.mediaId));
+  const removed = new Set(baseline.filter(id => !now.has(id)));
+  const out = (stored || []).filter(r => !r.mediaId || !removed.has(r.mediaId));
+  const present = new Set(out.map(r => r.mediaId));
+  for (const m of local) {
+    if (m.mediaId && !before.has(m.mediaId) && !present.has(m.mediaId)) { out.push(m); present.add(m.mediaId); }
+  }
+  return out;
+}
