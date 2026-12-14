@@ -182,7 +182,7 @@ test.describe('without the service worker', () => {
       await expect.poll(async () => (await hmiPorts(app)).length, POLL).toBe(2);
       await portIp(app).fill('192.0.2.12');
 
-      await expect.poll(async () => (await hmiPorts(app)).map(p => [p.portNumber, p.ipAddress || '']), POLL)
+      await expect.poll(async () => (await hmiPorts(app)).map((p: { portNumber?: number, ipAddress?: string }) => [p.portNumber, p.ipAddress || '']), POLL)
         .toEqual([[1, '192.0.2.12'], [2, '']]);
       await expect(app.locator('#toast')).not.toContainText('another tab');
     });
