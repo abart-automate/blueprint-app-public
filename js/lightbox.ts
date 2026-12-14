@@ -150,6 +150,12 @@ export async function openMediaLightbox(allItems: MediaItem[], index: number): P
     });
   });
 
+  // Thumbnail placeholder on every slide. PhotoSwipe uses `msrc` only for the
+  // photo the viewer opens on (stretching a large thumbnail is costly); every
+  // other slide gets a blank box, which is all you saw on a photo swiped to
+  // while it loaded. Our thumbnails are small (THUMB_MAX_EDGE), so this is cheap.
+  lightbox.addFilter('placeholderSrc', (src, content) => src || content.data.msrc || false);
+
   // Keep the thumbnail placeholder up until the full-res image is decoded.
   // PhotoSwipe drops it on the image's `load` event, but on Safari it only adds
   // the image to the slide once decode() resolves — and a phone-camera original

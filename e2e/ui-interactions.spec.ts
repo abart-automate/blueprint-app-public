@@ -111,12 +111,10 @@ test.describe('PLC slot reordering', () => {
 test.describe('photo viewer', () => {
   test.beforeEach(async ({ seedData }) => { await seedData(syntheticPlant); });
 
-  test('the slide always shows a picture while a large photo loads — never a black gap', async ({ app }) => {
-    test.setTimeout(60_000);
+  /** Opens the test panel and uploads `count` camera-sized JPEGs (slow to decode, as on a phone). */
+  async function uploadLargePhotos(app: Page, count: number) {
     await app.locator('.nav-btn[data-page="panels"]').click();
     await app.locator(`#app-main .card[data-id="${IDS.panel}"]`).click();
-
-    // A camera-sized JPEG (slow to decode, as on a phone), drawn in the page.
     const jpeg = await app.evaluate(async () => {
       const c = document.createElement('canvas');
       c.width = 4000; c.height = 3000;
@@ -130,14 +128,18 @@ test.describe('photo viewer', () => {
       let s = ''; for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
       return btoa(s);
     });
+    const buffer = Buffer.from(jpeg, 'base64');
     await app.locator('#det-gallery input[type="file"][multiple]')
-      .setInputFiles({ name: 'big.jpg', mimeType: 'image/jpeg', buffer: Buffer.from(jpeg, 'base64') });
-    const thumb = app.locator('#det-gallery .img-thumb img').first();
-    await expect(thumb).toBeVisible({ timeout: 15_000 });
+      .setInputFiles(Array.from({ length: count }, (_, i) => ({ name: `big-${i}.jpg`, mimeType: 'image/jpeg', buffer })));
+    await expect(app.locator('#det-gallery .img-thumb img')).toHaveCount(count, { timeout: 15_000 });
+  }
 
-    // Reproduce a phone's timing, which a desktop CPU hides: a camera original
-    // finishes loading only after the viewer has opened (1.5 s late here), then
-    // takes seconds to decode (4 s here). PhotoSwipe listens with img.onload.
+  /**
+   * Reproduces a phone's timing, which a desktop CPU hides: a camera original
+   * finishes loading only after the viewer has opened (1.5 s late here), then
+   * takes seconds to decode (4 s here). PhotoSwipe listens with img.onload.
+   */
+  async function slowDownImageLoading(app: Page) {
     await app.evaluate(() => {
       const decode = HTMLImageElement.prototype.decode;
       HTMLImageElement.prototype.decode = function () {
@@ -152,10 +154,16 @@ test.describe('photo viewer', () => {
         },
       });
     });
+  }
 
-    // Sample every frame from opening until the full image is up: count the frames
-    // in which the open slide holds no <img> at all (placeholder already gone,
-    // full image not yet added — what showed as a black screen on iPhone).
+  /**
+   * Samples every frame until the open slide shows its full image, counting the
+   * frames in which that slide holds no <img> at all: either the placeholder is
+   * gone before the full image is added, or the placeholder is PhotoSwipe's blank
+   * box instead of the thumbnail. Both showed as a black screen on iPhone.
+   * Resolves with the count.
+   */
+  async function countFramesWithoutPicture(app: Page, open: () => Promise<void>) {
     await app.evaluate(() => {
       const w = window as any;
       w.__emptyFrames = 0; w.__fullShown = false;
@@ -170,9 +178,32 @@ test.describe('photo viewer', () => {
       };
       requestAnimationFrame(tick);
     });
-    await thumb.click();
+    await open();
     await expect.poll(() => app.evaluate(() => (window as any).__fullShown), { timeout: 20_000 }).toBe(true);
-    expect(await app.evaluate(() => (window as any).__emptyFrames)).toBe(0);
+    return app.evaluate(() => (window as any).__emptyFrames as number);
+  }
+
+  test('the slide always shows a picture while a large photo loads — never a black gap', async ({ app }) => {
+    test.setTimeout(60_000);
+    await uploadLargePhotos(app, 1);
+    await slowDownImageLoading(app);
+    expect(await countFramesWithoutPicture(app, () => app.locator('#det-gallery .img-thumb img').first().click())).toBe(0);
+  });
+
+  test('swiping to the next photo shows its thumbnail while it loads, not a black box', async ({ app }) => {
+    test.setTimeout(60_000);
+    await uploadLargePhotos(app, 2);
+    await slowDownImageLoading(app);
+    await app.locator('#det-gallery .img-thumb img').first().click();
+    // Next photo straight away, while it is still loading. PhotoSwipe gives only
+    // the photo you open a thumbnail placeholder; the rest got a blank box.
+    // (Arrow key: the arrow buttons are hidden on touch screens. PhotoSwipe
+    // ignores it until its opening animation ends, hence the retry.)
+    await expect(app.locator('.pswp__counter')).toHaveText('1 / 2');
+    expect(await countFramesWithoutPicture(app, () => expect(async () => {
+      await app.keyboard.press('ArrowRight');
+      await expect(app.locator('.pswp__counter')).toHaveText('2 / 2', { timeout: 200 });
+    }).toPass({ timeout: 5_000 }))).toBe(0);
   });
 });
 
