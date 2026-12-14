@@ -74,6 +74,37 @@ test.describe('service-worker update', () => {
   });
 });
 
+test.describe('service-worker update with HTTP-cached HTML', () => {
+  // Regression: GitHub Pages sends HTML with max-age=600. The new worker's
+  // precache used to take index.html from the browser's HTTP cache — the
+  // previous build's copy — and serve it after "Update Now". That HTML points
+  // at the previous build's bundle, which the deploy has deleted: blank app.
+  test.use({ serviceWorkers: 'allow' });
+  let server: VersionServer;
+  test.beforeEach(async () => { server = await startVersionServer({ htmlCacheControl: 'max-age=600' }); });
+  test.afterEach(async () => { await server.close(); });
+
+  test('"Update Now" loads the new build, not a blank page', async ({ page }) => {
+    // The installed app opens at manifest.json's start_url, index.html.
+    await page.goto(server.url + 'index.html');
+    await waitForSwSettled(page);
+    await seed(page, syntheticPlant);
+
+    server.publishNewVersion();
+    await page.evaluate(async () => { await (await navigator.serviceWorker.getRegistration())?.update(); });
+    await expect(page.locator('#update-banner')).toBeVisible({ timeout: 10_000 });
+
+    const reloaded = page.waitForEvent('load');
+    await page.locator('#update-now-btn').click();
+    await reloaded;
+
+    await openArea(page, IDS.area);
+    // A later launch is served entirely from the new worker's cache.
+    await page.reload();
+    await openArea(page, IDS.area);
+  });
+});
+
 test.describe('without the service worker', () => {
   test.beforeEach(async ({ seedData }) => {
     await seedData(syntheticPlant);
