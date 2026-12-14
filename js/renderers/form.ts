@@ -4,7 +4,7 @@ import type { EntityConfig, EntityType, FieldDef } from '../entity-config.js';
 import { getById } from '../db.js';
 import { ASSET_CLASS_NETWORK_PORTS, ASSIGN_STORE_MAP, CARD_TYPE_IO_TYPES, CARD_TYPE_NET_TYPES, CARD_TYPE_TERMINAL_TYPES, ENTITY, FORM_TYPE, PLC_CARD_TYPE_FIELDS } from '../entity-config.js';
 import { $, el, refreshAll, state } from '../state.js';
-import { attachFieldEmptyToggle, buildEnumOptions, buildRefOptions, esc, isSwitchAsset } from '../utils.js';
+import { buildEnumOptions, buildRefOptions, esc, isSwitchAsset } from '../utils.js';
 import { _renderNetworkPortsTable, renderClassItemTables, renderIoPointsTable, renderItemTableForm, renderMediaGallery, renderMediaSlot, renderNetworkPortsTableForm, renderPowerBusTableForm, renderSwitchNetworksTableForm, renderSwitchPortsTableForm, syncIoPointCount } from './tables.js';
 import { _field } from '../operations.js';
 /* ============================================================
@@ -54,19 +54,15 @@ export async function renderSlotForm(): Promise<void> {
   const cardTypeOpts = Object.keys(PLC_CARD_TYPE_FIELDS)
     .map(t => `<option value="${t}"${existing?.cardType === t ? ' selected' : ''}>${t}</option>`)
     .join('');
-  const nameEmptyCls      = !existing?.name          ? ' field-empty' : '';
-  const cardTypeEmptyCls  = !existing?.cardType       ? ' field-empty' : '';
-  const partNumEmptyCls   = !existing?.partNumber     ? ' field-empty' : '';
-  const firmwareEmptyCls  = !existing?.firmwareVersion ? ' field-empty' : '';
   el.formBody.innerHTML = `
     <div class="fg"><label class="fg-label">Card Name</label>
-      <input class="f-input${nameEmptyCls}" id="f-name" type="text" value="${esc(existing?.name || '')}" placeholder="Card Name"></div>
+      <input class="f-input" id="f-name" type="text" value="${esc(existing?.name || '')}" placeholder="Card Name"></div>
     <div class="fg"><label class="fg-label">Card Type</label>
-      <select class="f-select${cardTypeEmptyCls}" id="f-cardType"><option value=""></option>${cardTypeOpts}</select></div>
+      <select class="f-select" id="f-cardType"><option value=""></option>${cardTypeOpts}</select></div>
     <div class="fg"><label class="fg-label">Part Number</label>
-      <input class="f-input${partNumEmptyCls}" id="f-partNumber" type="text" value="${esc(existing?.partNumber || '')}" placeholder="Part Number"></div>
+      <input class="f-input" id="f-partNumber" type="text" value="${esc(existing?.partNumber || '')}" placeholder="Part Number"></div>
     <div class="fg"><label class="fg-label">Firmware Version</label>
-      <input class="f-input${firmwareEmptyCls}" id="f-firmwareVersion" type="text" value="${esc(existing?.firmwareVersion || '')}" placeholder="Firmware Version"></div>
+      <input class="f-input" id="f-firmwareVersion" type="text" value="${esc(existing?.firmwareVersion || '')}" placeholder="Firmware Version"></div>
     <div id="slot-cardtype-container"></div>
     <div id="io-points-wrap" style="display:none">
       <div class="form-section-hdr">IO Points</div>
@@ -86,8 +82,6 @@ export async function renderSlotForm(): Promise<void> {
     </div>
   `;
 
-  /* Delegated .field-empty toggle for slot form */
-  attachFieldEmptyToggle(el.formBody, '.f-input, .f-textarea', '.f-select');
 
   const renderSlotCardTypeFields = async () => {
     const cardType  = _field('f-cardType')?.value;
@@ -230,8 +224,6 @@ export async function renderEntityForm(): Promise<void> {
 
   el.formBody.innerHTML = html;
 
-  /* Delegated .field-empty toggle — covers static fields and all dynamic containers */
-  attachFieldEmptyToggle(el.formBody, '.f-input, .f-textarea', '.f-select');
 
   if (cfg.itemTables) {
     for (const t of cfg.itemTables) renderItemTableForm(t.key, t.label);
@@ -422,26 +414,25 @@ export async function buildFormField(f: FieldDef, existing: Record<string, any> 
     ? (state.formPreset?.field === f.key ? state.formPreset.value : (state.formPreset?.extra?.[f.key] ?? null))
     : null;
   const val      = existing?.[f.key] ?? presetVal ?? '';
-  const emptyCls = !val ? ' field-empty' : '';
 
   if (f.type === 'text') {
     return `<div class="fg">
       <label class="fg-label">${esc(f.label)}${f.required ? '<span class="req">*</span>' : ''}</label>
-      <input id="f-${f.key}" class="f-input${emptyCls}" type="text" value="${esc(val)}" placeholder="${esc(f.label)}">
+      <input id="f-${f.key}" class="f-input" type="text" value="${esc(val)}" placeholder="${esc(f.label)}">
     </div>`;
   }
 
   if (f.type === 'textarea') {
     return `<div class="fg">
       <label class="fg-label">${esc(f.label)}</label>
-      <textarea id="f-${f.key}" class="f-textarea${emptyCls}" placeholder="${esc(f.label)}">${esc(val)}</textarea>
+      <textarea id="f-${f.key}" class="f-textarea" placeholder="${esc(f.label)}">${esc(val)}</textarea>
     </div>`;
   }
 
   if (f.type === 'enum') {
     return `<div class="fg">
       <label class="fg-label">${esc(f.label)}</label>
-      <select id="f-${f.key}" class="f-select${emptyCls}">
+      <select id="f-${f.key}" class="f-select">
         <option value="">— Select —</option>
         ${buildEnumOptions(f.options, val)}
       </select>
@@ -460,7 +451,7 @@ export async function buildFormField(f: FieldDef, existing: Record<string, any> 
     const readOnly = (f as any).readOnly;
     return `<div class="fg">
       <label class="fg-label">${esc(f.label)}${f.required ? '<span class="req">*</span>' : ''}</label>
-      <select id="f-${f.key}" class="f-select${emptyCls}"${readOnly ? ' disabled' : ''}>
+      <select id="f-${f.key}" class="f-select"${readOnly ? ' disabled' : ''}>
         <option value="">— Unassigned —</option>
         ${buildRefOptions(items, val)}
       </select>
@@ -477,10 +468,9 @@ export async function buildFormField(f: FieldDef, existing: Record<string, any> 
   if (fType === 'assign-type') {
     const preset   = state.formPreset?.field === 'assignedToType' ? state.formPreset.value : null;
     const current  = existing?.assignedToType || preset || '';
-    const typeCls  = !current ? ' field-empty' : '';
     return `<div class="fg">
       <label class="fg-label">${esc(f.label)}</label>
-      <select id="f-assign-type" class="f-select${typeCls}">
+      <select id="f-assign-type" class="f-select">
         <option value="">— Select type —</option>
         ${buildEnumOptions((f as any).options, current)}
       </select>
@@ -490,7 +480,7 @@ export async function buildFormField(f: FieldDef, existing: Record<string, any> 
   if (fType === 'assign-id') {
     return `<div class="fg" id="fg-assign-id" style="display:none">
       <label class="fg-label" id="label-assign-id">Assigned Item</label>
-      <select id="f-assign-id" class="f-select field-empty">
+      <select id="f-assign-id" class="f-select">
         <option value="">— Select —</option>
       </select>
     </div>`;

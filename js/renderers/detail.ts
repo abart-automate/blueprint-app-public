@@ -7,7 +7,7 @@ import { getById, setSetting, upsert } from '../db.js';
 import { mergeMediaChanges, mergeTableRows, remapSwitchPortSlots, withSlotUids } from '../integrity.js';
 import { ASSET_CLASS_NETWORK_PORTS, ASSIGN_STORE_MAP, CARD_TYPE_IO_TYPES, CARD_TYPE_NET_TYPES, CARD_TYPE_TERMINAL_TYPES, ENTITY, FORM_TYPE, ICON_BACK, ICON_CHEVRON, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_DUPLICATE, ICON_GRIP, ICON_RM, PLC_CARD_TYPE_FIELDS } from '../entity-config.js';
 import { confirm, el, freshRecords, refreshAll, showToast, state } from '../state.js';
-import { attachFieldEmptyToggle, buildDetailCompletenessHtml, buildEnumOptions, buildLegacyNetworkPortRow, buildRefOptions, debounce, esc, formatNetworkPortLabels, getEffectiveFields, getEntityNetworkPorts, isSwitchAsset, itemTables, renumberSlots, resolveFieldOptions, resolveRefName, sortByName } from '../utils.js';
+import { buildDetailCompletenessHtml, buildEnumOptions, buildLegacyNetworkPortRow, buildRefOptions, debounce, esc, formatNetworkPortLabels, getEffectiveFields, getEntityNetworkPorts, isSwitchAsset, itemTables, renumberSlots, resolveFieldOptions, resolveRefName, sortByName } from '../utils.js';
 import { entityHasMedia, loadMedia, revokeBlobUrlsInContainer, toMediaRefs } from '../media.js';
 import { IO_SIGNAL_OPTS, IO_WIRING_OPTS, renderItemTableDetail, renderMediaGallery, renderMediaSlot, renderNetworkPortsTableDetail, renderPowerBusTableDetail, renderSwitchNetworksTableDetail, renderSwitchPortsTableDetail } from './tables.js';
 import { cascadePanelAreaToAssets, deleteItem, duplicateItem, validateRequiredFields, validateSlotUniqueIp, validateUniqueIp, validateUniqueName } from '../operations.js';
@@ -25,6 +25,8 @@ import { cardHTML, cardThumbHtml, closeDetail, openAssignOrCreate, openDetail, o
 
 // preserveScroll: re-renders in place after a slot edit; saves/restores scroll to avoid jump.
 export async function renderDetail({ preserveScroll = false }: { preserveScroll?: boolean } = {}): Promise<void> {
+  // The rows a slot drag is moving are about to be replaced: drop its ghost now.
+  cancelSlotDrag();
   // Never let a re-render silently drop a valid edit: save whatever is pending
   // (and wait for in-flight writes) before the render resets the edit buffers.
   // (An edit failing validation is still discarded here, as before — paths that
@@ -118,15 +120,15 @@ export async function renderSlotDetail(savedScroll: number): Promise<void> {
              <tr>
                <td>${i}</td>
                ${isAnalog ? `
-                 <td><select class="det-inline-select${!r.signalType ? ' field-empty' : ''}" data-io-idx="${i}" data-io-field="signalType">
+                 <td><select class="det-inline-select" data-io-idx="${i}" data-io-field="signalType">
                    <option value=""></option>
                    ${IO_SIGNAL_OPTS.map(o => `<option value="${esc(o)}"${r.signalType === o ? ' selected' : ''}>${esc(o)}</option>`).join('')}
                  </select></td>
-                 <td><select class="det-inline-select${!r.wiringType ? ' field-empty' : ''}" data-io-idx="${i}" data-io-field="wiringType">
+                 <td><select class="det-inline-select" data-io-idx="${i}" data-io-field="wiringType">
                    <option value=""></option>
                    ${IO_WIRING_OPTS.map(o => `<option value="${esc(o)}"${r.wiringType === o ? ' selected' : ''}>${esc(o)}</option>`).join('')}
                  </select></td>` : ''}
-               <td><input type="text" class="det-inline-input${!r.label ? ' field-empty' : ''}" data-io-idx="${i}" data-io-field="label" value="${esc(r.label || '')}" placeholder="Description"></td>
+               <td><input type="text" class="det-inline-input" data-io-idx="${i}" data-io-field="label" value="${esc(r.label || '')}" placeholder="Description"></td>
              </tr>`).join('')}
            </tbody>
          </table>`
@@ -276,8 +278,6 @@ export async function renderSlotDetail(savedScroll: number): Promise<void> {
     });
   });
 
-  /* Delegated toggle for .field-empty — covers all field and IO controls */
-  attachFieldEmptyToggle(el.detail, '[data-edit-field], [data-io-idx]');
 
   /* ------------------------------------------------------------------
      Button wiring
@@ -360,27 +360,25 @@ export function buildSlotRow(rackId: string, slotNumber: number, slot: any, { is
  */
 export function buildEditableFieldHtml(f: FieldDef, item: any): string {
   const rawVal   = item[f.key] ?? '';
-  const isEmpty  = rawVal === '' || rawVal == null;
-  const emptyCls = isEmpty ? ' field-empty' : '';
 
   if (f.type === 'text') {
-    return `<input type="text" class="det-inline-input${emptyCls}" data-edit-field="${f.key}" value="${esc(String(rawVal))}" placeholder="${esc(f.label)}">`;
+    return `<input type="text" class="det-inline-input" data-edit-field="${f.key}" value="${esc(String(rawVal))}" placeholder="${esc(f.label)}">`;
   }
 
   if (f.type === 'textarea') {
-    return `<textarea class="det-inline-textarea${emptyCls}" data-edit-field="${f.key}" placeholder="${esc(f.label)}">${esc(String(rawVal))}</textarea>`;
+    return `<textarea class="det-inline-textarea" data-edit-field="${f.key}" placeholder="${esc(f.label)}">${esc(String(rawVal))}</textarea>`;
   }
 
   if (f.type === 'enum') {
     // resolveFieldOptions handles assetSubclass whose options are dynamic (driven by assetClass)
-    return `<select class="det-inline-select${emptyCls}" data-edit-field="${f.key}">
+    return `<select class="det-inline-select" data-edit-field="${f.key}">
       <option value="">— Select —</option>
       ${buildEnumOptions(resolveFieldOptions(f, item), rawVal)}
     </select>`;
   }
 
   if (f.type === 'ref') {
-    return `<select class="det-inline-select${emptyCls}" data-edit-field="${f.key}">
+    return `<select class="det-inline-select" data-edit-field="${f.key}">
       <option value="">— Unassigned —</option>
       ${buildRefOptions(state.cache[f.refStore] || [], rawVal)}
     </select>`;
@@ -801,8 +799,6 @@ export async function renderEntityDetail(savedScroll: number): Promise<void> {
     });
   });
 
-  /* Delegated toggle for .field-empty — covers all editable field controls */
-  attachFieldEmptyToggle(el.detail, '[data-edit-field]');
 
   // When the user changes the panel, auto-fill the area to match the panel's area.
   // This mirrors the cascade logic previously in activateInlineEdit.
@@ -878,37 +874,14 @@ export async function renderEntityDetail(savedScroll: number): Promise<void> {
     });
   });
 
-  // Move slot up — swap with predecessor, renumber, persist.
-  el.detail.querySelectorAll('.rack-slot-up').forEach(btn0 => {
+  // Move slot up / down — swap with the neighbouring row. data-slot-num is read
+  // at tap time: moveSlotRow keeps it current while earlier moves are still saving.
+  el.detail.querySelectorAll('.rack-slot-up, .rack-slot-dn').forEach(btn0 => {
     const btn = btn0 as HTMLElement;
-    btn.addEventListener('click', async e => {
+    btn.addEventListener('click', e => {
       e.stopPropagation();
-      const rackId  = btn.dataset.rackId;
-      const idx     = Number(btn.dataset.slotNum);
-      const rack    = state.refs.assets?.[rackId as string];
-      if (!rack || idx <= 0) return;
-      await mutateRackSlots(rackId as string, slots => {
-        if (idx >= slots.length) return null;
-        [slots[idx - 1], slots[idx]] = [slots[idx], slots[idx - 1]];
-        return slots;
-      });
-    });
-  });
-
-  // Move slot down — swap with successor, renumber, persist.
-  el.detail.querySelectorAll('.rack-slot-dn').forEach(btn0 => {
-    const btn = btn0 as HTMLElement;
-    btn.addEventListener('click', async e => {
-      e.stopPropagation();
-      const rackId  = btn.dataset.rackId;
-      const idx     = Number(btn.dataset.slotNum);
-      const rack    = state.refs.assets?.[rackId as string];
-      if (!rack || idx >= (rack.slots?.length ?? 0) - 1) return;
-      await mutateRackSlots(rackId as string, slots => {
-        if (idx >= slots.length - 1) return null;
-        [slots[idx], slots[idx + 1]] = [slots[idx + 1], slots[idx]];
-        return slots;
-      });
+      const idx = Number(btn.dataset.slotNum);
+      moveSlotRow(btn.dataset.rackId as string, idx, btn.classList.contains('rack-slot-up') ? idx - 1 : idx + 1);
     });
   });
 
@@ -939,16 +912,17 @@ export async function renderEntityDetail(savedScroll: number): Promise<void> {
   // Drag-to-reorder via Pointer Events API — same approach as the detail-pane resize handle.
   // The grip icon on each slot row acts as the drag handle; setPointerCapture keeps events
   // routing to the grip even when the pointer moves outside it during a fast drag.
+  // The grip has touch-action: none (style.css) so a touch drag is not taken over by
+  // page scrolling; if the browser cancels the gesture anyway (pointercancel /
+  // lostpointercapture), the drag ends without moving anything.
   el.detail.querySelectorAll('.rack-slot-grip').forEach(grip0 => {
     const grip = grip0 as HTMLElement;
     grip.addEventListener('pointerdown', e => {
       e.stopPropagation();
-      const rackId      = grip.dataset.rackId;
-      const rack        = state.refs.assets?.[rackId as string];
-      if (!rack?.slots?.length) return;
-
+      cancelSlotDrag(); // never two drags (e.g. a second finger)
+      const rackId      = grip.dataset.rackId as string;
       const draggedIdx  = Number(grip.dataset.slotNum);
-      const rows        = [...el.detail.querySelectorAll(`.rack-slot-row[data-rack-id="${rackId}"]`)] as HTMLElement[];
+      const rows        = slotRowsOf(rackId);
       if (rows.length < 2) return; // Nothing to reorder with a single slot.
 
       // Snapshot each row's vertical midpoint at drag-start so we can determine the
@@ -1003,29 +977,31 @@ export async function renderEntityDetail(savedScroll: number): Promise<void> {
         positionIndicator(currentDropIdx);
       }
 
-      async function onUp() {
-        grip.removeEventListener('pointermove', onMove);
-        grip.removeEventListener('pointerup',   onUp);
+      // One teardown for every way a drag can end. Before pointercancel was handled,
+      // a touch drag taken over by scrolling left the ghost on <body> — it stayed on
+      // screen even after navigating away — and the source row dimmed.
+      function endDrag(drop: boolean): void {
+        if (_cancelSlotDrag !== cancel) return; // already ended
+        _cancelSlotDrag = null;
+        grip.removeEventListener('pointermove',        onMove);
+        grip.removeEventListener('pointerup',          onUp);
+        grip.removeEventListener('pointercancel',      cancel);
+        grip.removeEventListener('lostpointercapture', cancel);
         ghost.remove();
         indicator.remove();
         srcRow.classList.remove('rack-slot-dragging');
-
-        if (currentDropIdx !== draggedIdx) {
-          const dropIdx = currentDropIdx;
-          await mutateRackSlots(rackId as string, slots => {
-            if (draggedIdx >= slots.length) return null;
-            const [moved] = slots.splice(draggedIdx, 1);
-            // computeDropIdx already adjusts for the index shift caused by removing the
-            // dragged element (returns after-1 when dropping past the original position),
-            // so insertAt is always the final dropIdx with no additional offset needed.
-            slots.splice(dropIdx, 0, moved);
-            return slots;
-          });
-        }
+        // computeDropIdx already adjusts for the index shift caused by removing the
+        // dragged row, so currentDropIdx is the final position.
+        if (drop) moveSlotRow(rackId, draggedIdx, currentDropIdx);
       }
+      const onUp   = () => endDrag(true);
+      const cancel = () => endDrag(false);
+      _cancelSlotDrag = cancel;
 
-      grip.addEventListener('pointermove', onMove);
-      grip.addEventListener('pointerup',   onUp);
+      grip.addEventListener('pointermove',        onMove);
+      grip.addEventListener('pointerup',          onUp);
+      grip.addEventListener('pointercancel',      cancel);
+      grip.addEventListener('lostpointercapture', cancel);
     });
   });
 
@@ -1613,11 +1589,14 @@ function pushEditHistoryEntries(
  * any pending field edit, then — inside the write queue — re-reads the rack
  * fresh, applies `mutate` to a copy of its slots, renumbers and persists.
  * `mutate` returns null to abort (e.g. the index no longer exists).
- * Re-renders the panel afterwards.
+ * Re-renders the panel afterwards unless `render` is false (queued slot moves
+ * render once, after the last one — see moveSlotRow). Resolves false if
+ * nothing was saved because of an invalid pending edit or a failed write.
  */
-async function mutateRackSlots(rackId: string, mutate: (slots: any[]) => any[] | null): Promise<void> {
+async function mutateRackSlots(rackId: string, mutate: (slots: any[]) => any[] | null, { render = true }: { render?: boolean } = {}): Promise<boolean> {
   const flushed = await flushPendingAutosave();
-  if (!flushed.ok) { showToast('Fix the highlighted field first', 'error'); return; }
+  if (!flushed.ok) { showToast('Fix the highlighted field first', 'error'); return false; }
+  let ok = true;
   try {
     await enqueueDetailWrite(async () => {
       const rack = await getById('assets', rackId);
@@ -1636,10 +1615,86 @@ async function mutateRackSlots(rackId: string, mutate: (slots: any[]) => any[] |
       }
     });
   } catch (err) {
+    ok = false;
     showToast('Failed to update slots', 'error');
     console.error('[mutateRackSlots]', err);
   }
-  await renderDetail({ preserveScroll: true });
+  if (render) await renderDetail({ preserveScroll: true });
+  return ok;
+}
+
+/* ---- PLC slot moves (arrows + drag) ---- */
+
+/** The slot rows of one rack in the open detail panel, in on-screen order. */
+function slotRowsOf(rackId: string): HTMLElement[] {
+  return [...el.detail.querySelectorAll<HTMLElement>(`.rack-slot-row[data-rack-id="${rackId}"]`)];
+}
+
+/**
+ * Moves one slot row from position `from` to `to` on screen only, then
+ * relabels every row: "Slot N", each control's data-slot-num and the first/last
+ * arrow disabled states belong to the position, not the card. Returns false if
+ * either position does not exist.
+ */
+function shiftSlotRow(rackId: string, from: number, to: number): boolean {
+  const rows = slotRowsOf(rackId);
+  if (from === to || !rows[from] || !rows[to]) return false;
+  rows[to][from < to ? 'after' : 'before'](rows[from]);
+  const moved = slotRowsOf(rackId);
+  moved.forEach((row, i) => {
+    row.dataset.slotNum = String(i);
+    row.querySelectorAll<HTMLElement>('[data-slot-num]').forEach(c => { c.dataset.slotNum = String(i); });
+    const name = row.querySelector('.sn-det-name');
+    if (name) name.textContent = `Slot ${i}`;
+    const up = row.querySelector<HTMLButtonElement>('.rack-slot-up');
+    const dn = row.querySelector<HTMLButtonElement>('.rack-slot-dn');
+    if (up) up.disabled = i === 0;
+    if (dn) dn.disabled = i === moved.length - 1;
+  });
+  return true;
+}
+
+/*
+ * Slot moves (arrow taps and drag-drops) show on screen at once and save in
+ * order behind this chain, with one re-render after the last. Before, every tap
+ * saved and re-rendered on its own, and a second tap landing before that
+ * re-render still carried its row's old index — so two quick taps on "down"
+ * moved the card down and straight back up. Now each tap reads the index from
+ * rows that shiftSlotRow has already rearranged, so it addresses the card the
+ * user sees. If a save fails, the rest are dropped and the rows not yet saved
+ * are moved back.
+ */
+/** Ends the slot drag in progress, if any, without moving anything (set by the grip's pointerdown). */
+let _cancelSlotDrag: (() => void) | null = null;
+function cancelSlotDrag(): void { _cancelSlotDrag?.(); }
+
+let _slotMoveChain: Promise<void> = Promise.resolve();
+const _unsavedSlotMoves: Array<{ rackId: string, from: number, to: number }> = [];
+let _slotMoveFailed = false;
+
+function moveSlotRow(rackId: string, from: number, to: number): void {
+  if (!shiftSlotRow(rackId, from, to)) return;
+  const move = { rackId, from, to };
+  _unsavedSlotMoves.push(move);
+  _slotMoveChain = _slotMoveChain.then(async () => {
+    if (!_slotMoveFailed) {
+      const saved = await mutateRackSlots(rackId, slots => {
+        if (from >= slots.length || to >= slots.length) return null;
+        slots.splice(to, 0, ...slots.splice(from, 1));
+        return slots;
+      }, { render: false });
+      if (saved) _unsavedSlotMoves.shift(); else _slotMoveFailed = true;
+    }
+    if (_unsavedSlotMoves.length && _unsavedSlotMoves[_unsavedSlotMoves.length - 1] !== move) return; // more queued
+    if (_slotMoveFailed) {
+      // Undo the on-screen moves that never saved, newest first.
+      for (const m of _unsavedSlotMoves.reverse()) shiftSlotRow(m.rackId, m.to, m.from);
+      _unsavedSlotMoves.length = 0;
+      _slotMoveFailed = false;
+    } else {
+      await renderDetail({ preserveScroll: true });
+    }
+  });
 }
 
 /* ---- Serialized write queue ---- */

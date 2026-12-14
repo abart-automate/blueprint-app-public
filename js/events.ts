@@ -3,7 +3,7 @@ import type { EntityConfig, EntityType } from './entity-config.js';
 import { ENTITY } from './entity-config.js';
 import { $, el, state } from './state.js';
 import { processImportFile, saveForm } from './operations.js';
-import { closeDetail, closeSheet, initDetailResizeHandle, navigate, openSheet, toggleHistoryPanel } from './app.js';
+import { closeDetail, closeSheet, initDetailResizeHandle, navigate, openSheet, toggleHistoryPanel, wireHistoryPanelDismiss } from './app.js';
 import { closeQuickAdd, openQuickAdd, saveQuickAdd } from './renderers/quick-add.js';
 import { flushPendingAutosave } from './renderers/detail.js';
 /* ============================================================
@@ -54,6 +54,7 @@ export function wireEvents(): void {
 
   // Recent Changes (autosave undo history) toggle — see B4 of the autosave plan
   el.historyToggle.addEventListener('click', toggleHistoryPanel);
+  wireHistoryPanelDismiss();
 
   // Autosave data-loss guard (Risk 6): warn on tab close/refresh while a debounced
   // detail-panel edit hasn't been written to IndexedDB yet.

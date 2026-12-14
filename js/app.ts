@@ -591,12 +591,35 @@ export function refreshHistoryUi(): void {
   if (_historyExpanded) renderHistoryPanelList();
 }
 
+/** Opens or closes the Recent Changes dropdown. */
+export function setHistoryPanelOpen(open: boolean): void {
+  if (open === _historyExpanded) return;
+  _historyExpanded = open;
+  el.historyPanel.hidden = !open;
+  el.historyToggle.setAttribute('aria-expanded', String(open));
+  if (open) renderHistoryPanelList();
+}
+
 /** Click handler for #history-toggle (wired in js/events.js), mirroring home-stats-toggle's pattern. */
 export function toggleHistoryPanel(): void {
-  _historyExpanded = !_historyExpanded;
-  el.historyPanel.hidden = !_historyExpanded;
-  el.historyToggle.setAttribute('aria-expanded', String(_historyExpanded));
-  if (_historyExpanded) renderHistoryPanelList();
+  setHistoryPanelOpen(!_historyExpanded);
+}
+
+/**
+ * Closes the dropdown on a tap/click anywhere outside it (or its toggle) and on
+ * Escape, like any other popover. The tap still reaches what was tapped, so one
+ * tap on a nav button both closes the panel and navigates. Wired once from js/events.js.
+ */
+export function wireHistoryPanelDismiss(): void {
+  document.addEventListener('pointerdown', e => {
+    if (!_historyExpanded) return;
+    const t = e.target as Node | null;
+    if (t && (el.historyPanel.contains(t) || el.historyToggle.contains(t))) return;
+    setHistoryPanelOpen(false);
+  }, true);
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && _historyExpanded) { setHistoryPanelOpen(false); el.historyToggle.focus(); }
+  });
 }
 
 /** Loads the persisted undo history from settings at app init (js/init.js). */

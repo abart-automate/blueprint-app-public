@@ -499,22 +499,3 @@ export function buildRefOptions(items: DbRecord[], selectedId: string | undefine
 export function buildNetworkOptions(selectedId: string | undefined | null, networks: DbRecord[]): string {
   return buildRefOptions(networks, selectedId);
 }
-
-/* ---- FIELD-EMPTY TOGGLE ---- */
-
-/**
- * Attaches delegated input/change listeners that toggle the 'field-empty' class
- * based on whether the matched element has a value. changeSel defaults to inputSel
- * when both events should use the same selector (e.g. detail view); pass separate
- * selectors when input and select controls use different class names (e.g. form view).
- */
-export function attachFieldEmptyToggle(container: Element, inputSel: string, changeSel: string = inputSel): void {
-  container.addEventListener('input', e => {
-    const f = ((e.target as Element | null)?.closest(inputSel) ?? null) as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | null;
-    if (f) f.classList.toggle('field-empty', !f.value);
-  });
-  container.addEventListener('change', e => {
-    const f = ((e.target as Element | null)?.closest(changeSel) ?? null) as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | null;
-    if (f) f.classList.toggle('field-empty', !f.value);
-  });
-}

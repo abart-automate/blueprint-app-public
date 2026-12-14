@@ -127,15 +127,15 @@ function buildQaField(key: string, type: EntityType): string {
 
   if (f.type === 'text' || f.type === 'textarea') {
     const inner = f.type === 'textarea'
-      ? `<textarea id="f-${f.key}" class="f-textarea field-empty" placeholder="${esc(f.label)}"></textarea>`
-      : `<input id="f-${f.key}" class="f-input field-empty" type="text" value="" placeholder="${esc(f.label)}">`;
+      ? `<textarea id="f-${f.key}" class="f-textarea" placeholder="${esc(f.label)}"></textarea>`
+      : `<input id="f-${f.key}" class="f-input" type="text" value="" placeholder="${esc(f.label)}">`;
     return `<div class="fg"><label class="fg-label">${esc(f.label)}${requiredMark}</label>${inner}</div>`;
   }
 
   if (f.type === 'enum') {
     return `<div class="fg">
       <label class="fg-label">${esc(f.label)}${requiredMark}</label>
-      <select id="f-${f.key}" class="f-select field-empty">
+      <select id="f-${f.key}" class="f-select">
         <option value="">— Select —</option>
         ${buildEnumOptions(f.options, '')}
       </select>
@@ -146,7 +146,7 @@ function buildQaField(key: string, type: EntityType): string {
     const items = state.cache[(f as any).refStore as EntityType] || [];
     return `<div class="fg">
       <label class="fg-label">${esc(f.label)}</label>
-      <select id="f-${f.key}" class="f-select field-empty">
+      <select id="f-${f.key}" class="f-select">
         <option value="">— Unassigned —</option>
         ${buildRefOptions(items, '')}
       </select>
@@ -170,7 +170,7 @@ async function renderQuickAddFields(type: EntityType): Promise<void> {
       html += `<div id="qa-subclass-wrap" style="display:none">
         <div class="fg">
           <label class="fg-label">Subtype</label>
-          <select id="f-assetSubclass" class="f-select field-empty">
+          <select id="f-assetSubclass" class="f-select">
             <option value=""></option>
           </select>
         </div>

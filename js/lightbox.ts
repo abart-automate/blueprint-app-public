@@ -150,6 +150,33 @@ export async function openMediaLightbox(allItems: MediaItem[], index: number): P
     });
   });
 
+  // Keep the thumbnail placeholder up until the full-res image is decoded.
+  // PhotoSwipe drops it on the image's `load` event, but on Safari it only adds
+  // the image to the slide once decode() resolves — and a phone-camera original
+  // can take seconds to decode. In between, the slide had neither: the viewer
+  // went black after the blurry thumbnail.
+  // PhotoSwipe asks this filter every time it would drop a placeholder, so it is
+  // also where the decode starts (the opening photo is often preloaded before it
+  // has a slide, and then gets no loadComplete event). The placeholder stays
+  // until the image is decoded *and* in the slide; whichever finishes last — the
+  // decode here, or PhotoSwipe's appendImage — calls removePlaceholder, which
+  // asks again. A failed decode still releases it (the browser shows what it can).
+  const decoded  = new WeakSet<HTMLImageElement>();
+  const decoding = new WeakSet<HTMLImageElement>();
+  lightbox.addFilter('isKeepingPlaceholder', (keep, content) => {
+    const img = content.element;
+    if (keep || !(img instanceof HTMLImageElement)) return keep;
+    if (decoded.has(img)) return !img.isConnected;
+    if (!decoding.has(img)) {
+      decoding.add(img);
+      void img.decode().catch(() => {}).finally(() => {
+        decoded.add(img);
+        content.removePlaceholder();
+      });
+    }
+    return true;
+  });
+
   // Fallback for legacy slides opened without stored dimensions: read the real size once loaded.
   lightbox.on('loadComplete', ({ slide }) => {
     const el = slide.content.element;
