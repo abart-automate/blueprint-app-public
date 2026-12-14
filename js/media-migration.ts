@@ -19,6 +19,11 @@ import { classifyMediaEntry, collectMediaIds, countInlineEntries, hasInlineMedia
 /** Rows younger than this are never treated as orphans: they may belong to an unsaved form / Quick Add in another tab. */
 export const ORPHAN_GRACE_MS = 24 * 60 * 60 * 1000;
 
+/** Setting set once migrateInlineMedia() has completed a full pass. */
+export const MEDIA_MIGRATION_DONE_KEY = 'mediaStorageV4Done';
+/** Setting holding when collectOrphanMediaIfDue() last swept (epoch ms). */
+export const ORPHAN_SWEEP_KEY = 'lastOrphanMediaSweep';
+
 export interface MigrationProgress { done: number, total: number }
 export interface MigrationResult { migrated: number, damaged: number }
 
@@ -48,6 +53,11 @@ async function migrateRecord<T extends Record<string, any>>(record: T, onEntry: 
  * Resolves immediately (no progress callbacks) when nothing needs migrating.
  */
 export async function migrateInlineMedia(onProgress: (p: MigrationProgress) => void): Promise<MigrationResult> {
+  // Every write path stores MediaRefs, so once a full pass has completed there is
+  // nothing left to find — skip the scan, which reads every record and used to
+  // delay every launch. (Replace All / Clear All reset settings, so the next
+  // launch just scans once more.)
+  if (await getSetting(MEDIA_MIGRATION_DONE_KEY)) return { migrated: 0, damaged: 0 };
   const pending: Array<{ store: typeof ENTITY_STORES[number], record: DbRecord }> = [];
   for (const store of ENTITY_STORES) {
     for (const record of await getAll(store)) {
@@ -60,7 +70,7 @@ export async function migrateInlineMedia(onProgress: (p: MigrationProgress) => v
   const total = pending.reduce((n, p) => n + countInlineEntries(p.record), 0)
     + (checklistNeedsMigration ? checklist.reduce((n: number, c: any) => n + countInlineEntries(c), 0) : 0);
   const result: MigrationResult = { migrated: 0, damaged: 0 };
-  if (!total) return result;
+  if (!total) { await setSetting(MEDIA_MIGRATION_DONE_KEY, true); return result; }
 
   let done = 0;
   const tick = () => { done++; result.migrated++; onProgress({ done, total }); };
@@ -80,6 +90,7 @@ export async function migrateInlineMedia(onProgress: (p: MigrationProgress) => v
     }
     await setSetting('checklistItems', migratedItems);
   }
+  await setSetting(MEDIA_MIGRATION_DONE_KEY, true);
   return result;
 }
 
@@ -119,4 +130,18 @@ export async function collectOrphanMedia(): Promise<number> {
   const orphans = findOrphanMediaIds(rows, referenced, Date.now());
   await removeMany('media', orphans);
   return orphans.length;
+}
+
+/**
+ * Runs collectOrphanMedia() at most once per ORPHAN_GRACE_MS. A row only becomes
+ * collectable a full grace period after it was written, so sweeping more often
+ * finds nothing new — but each sweep reads every record. Returns the number of
+ * rows deleted, or null when skipped.
+ */
+export async function collectOrphanMediaIfDue(now = Date.now()): Promise<number | null> {
+  const last = Number(await getSetting(ORPHAN_SWEEP_KEY)) || 0;
+  if (now - last < ORPHAN_GRACE_MS && now >= last) return null;
+  const removed = await collectOrphanMedia();
+  await setSetting(ORPHAN_SWEEP_KEY, now);
+  return removed;
 }

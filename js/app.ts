@@ -671,17 +671,32 @@ export const PAGE_RENDERERS = {
   'parts-library': () => renderPartsLibraryPage(),
 };
 
-/** Re-renders the current page based on state.page. */
-export async function renderPage(): Promise<void> {
-  // Revoke any blob URLs from the outgoing page's card list before replacing el.main.
-  // hydrateMediaThumbs() creates untracked URLs invisible to revokeAllMediaUrls(); they must
-  // be explicitly revoked here on every page navigation to prevent accumulation toward the
-  // per-page blob URL cap.
-  revokeBlobUrlsInContainer(el.main);
-  el.main.innerHTML = '<div class="spinner"></div>';
-  const renderer = (PAGE_RENDERERS as Record<string, () => Promise<void>>)[state.page]
-    || (() => renderList(state.page as EntityType));
-  await renderer();
+let _renderSeq = 0;
+let _renderTail: Promise<void> = Promise.resolve();
+
+/**
+ * Re-renders the current page based on state.page. Renders run one at a time
+ * and only the latest request is carried out: page renderers are async (they
+ * load data first), so two overlapping renders — a nav tap while the previous
+ * page, or the start page, is still rendering — used to finish in either
+ * order, leaving the older page on screen under the newer page's title.
+ */
+export function renderPage(): Promise<void> {
+  const seq = ++_renderSeq;
+  const run = _renderTail.then(async () => {
+    if (seq !== _renderSeq) return; // superseded by a newer request
+    // Revoke any blob URLs from the outgoing page's card list before replacing el.main.
+    // hydrateMediaThumbs() creates untracked URLs invisible to revokeAllMediaUrls(); they must
+    // be explicitly revoked here on every page navigation to prevent accumulation toward the
+    // per-page blob URL cap.
+    revokeBlobUrlsInContainer(el.main);
+    el.main.innerHTML = '<div class="spinner"></div>';
+    const renderer = (PAGE_RENDERERS as Record<string, () => Promise<void>>)[state.page]
+      || (() => renderList(state.page as EntityType));
+    await renderer();
+  });
+  _renderTail = run.catch(err => console.error('[renderPage]', err));
+  return run;
 }
 
 /* ---- HOME ---- */

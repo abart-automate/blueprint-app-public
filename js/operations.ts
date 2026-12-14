@@ -6,7 +6,7 @@ import type { ExportRoot, ScopeSource } from './export-scope.js';
 
 import { ENTITY_STORES, getAll, getAllKeys, getById, getSetting, remove, removeMany, replaceStores, setSetting, upsert } from './db.js';
 import { ASSET_CLASS_NETWORK_PORTS, CARD_TYPE_IO_TYPES, CARD_TYPE_NET_TYPES, CARD_TYPE_TERMINAL_TYPES, ENTITY, FORM_TYPE, PLC_CARD_TYPE_FIELDS } from './entity-config.js';
-import { $, confirm, confirmThreeWay, el, promptInput, refreshAll, showToast, state } from './state.js';
+import { $, confirm, confirmThreeWay, el, freshRecords, promptInput, refreshAll, showToast, state } from './state.js';
 import { assertNever, errorMessage, esc, getEffectiveFields, isSwitchAsset, itemTables, renumberSlots } from './utils.js';
 import { classifyMediaEntry, collectEntityMedia, countInlineEntries, importInlineMedia, isMediaRef, mapEntityMediaAsync, revokeAllMediaUrls, sanitizeFilename, toMediaRef, toMediaRefs } from './media.js';
 import { collectReferencedMediaIds } from './media-migration.js';
@@ -428,12 +428,13 @@ export async function cascadeDeleteItem(type: EntityType, id: string, deleted?: 
 /**
  * Removes every reference to the given (already-deleted) record ids from all
  * entity records (see stripDeletedRefs in js/integrity.ts) and drops their
- * undo-history entries. Reads fresh from IndexedDB, not the cache.
+ * undo-history entries. Reads current records via freshRecords() (cache-backed,
+ * re-read whenever a store has been written).
  */
 export async function scrubReferencesTo(deleted: Set<string>): Promise<void> {
   if (!deleted.size) return;
   for (const store of ENTITY_STORES) {
-    for (const rec of await getAll(store)) {
+    for (const rec of await freshRecords(store)) {
       const cleaned = stripDeletedRefs(rec, deleted);
       if (cleaned) await upsert(store, cleaned);
     }
@@ -454,7 +455,7 @@ export async function scrubReferencesTo(deleted: Set<string>): Promise<void> {
  */
 export async function cascadePanelAreaToAssets(panelId: string, areaId: string | undefined): Promise<DbRecord[]> {
   const target = areaId || '';
-  const moved = (await getAll('assets')).filter(a => a.panelId === panelId && (a.areaId || '') !== target);
+  const moved = (await freshRecords('assets')).filter(a => a.panelId === panelId && (a.areaId || '') !== target);
   const saved: DbRecord[] = [];
   for (const a of moved) saved.push(await upsert('assets', { ...a, areaId: target }));
   return saved;

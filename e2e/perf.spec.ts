@@ -29,6 +29,11 @@ const nameInput = (page: Page) => page.locator('#detail-panel #det-name-input');
 const appears = (page: Page, selector: string) =>
   page.waitForFunction(sel => !!document.querySelector(sel), selector, { polling: 'raf', timeout: 30_000 });
 
+/** Waits (natively, as above) until the detail panel's name field shows `value`. */
+const nameIs = (page: Page, value: string) =>
+  page.waitForFunction(v => (document.querySelector('#detail-panel #det-name-input') as HTMLInputElement | null)?.value === v,
+    value, { polling: 'raf', timeout: 30_000 });
+
 type Row = { step: string, ms: number, getAll: number, budget: number };
 
 /** Counts IDBObjectStore.getAll() calls in the page (installed before any app code runs). */
@@ -77,6 +82,15 @@ test('large plant: common interactions stay responsive', async ({ app, seedData,
     await appears(app, `#app-main .card[data-id="${LARGE_IDS.fieldDevice}"]`);
   });
 
+  // Regression: a tap while the start page was still rendering let that older
+  // render finish last, leaving Home on screen under the "Assets" title.
+  await measure(app, rows, 'tap Assets as the start page renders → Assets list', 4_000, async () => {
+    await app.reload();
+    await app.waitForFunction(() => !!(window as any).__beforeAppReload, null, { polling: 5 }); // handlers wired
+    await app.locator('.nav-btn[data-page="assets"]').click();
+    await appears(app, `#app-main .card[data-id="${LARGE_IDS.fieldDevice}"]`);
+  });
+
   await measure(app, rows, 'open Assets list (from Panels)', 3_000, async () => {
     await app.locator('.nav-btn[data-page="panels"]').click();
     await appears(app, `#app-main .card[data-id="${LARGE_IDS.panel}"]`);
@@ -101,7 +115,7 @@ test('large plant: common interactions stay responsive', async ({ app, seedData,
   });
   await measure(app, rows, 'open a field device', 1_500, async () => {
     await app.locator(`#app-main .card[data-id="${LARGE_IDS.fieldDevice}"]`).click();
-    await expect(nameInput(app)).toHaveValue('Test Field Device 000-00');
+    await nameIs(app, 'Test Field Device 000-00');
   });
   await measure(app, rows, 'edit name → saved (incl. 1.1 s debounce)', 3_000, async () => {
     await nameInput(app).fill('Test Field Device 000-00 (edited)');
@@ -109,26 +123,26 @@ test('large plant: common interactions stay responsive', async ({ app, seedData,
       .toBe('Test Field Device 000-00 (edited)');
   });
 
+  await app.locator('#list-search').fill('Test PLC Rack 000'); // untimed: a search is measured above
   await measure(app, rows, 'open a PLC rack (12 cards)', 1_500, async () => {
-    await app.locator('#list-search').fill('Test PLC Rack 000');
     await app.locator(`#app-main .card[data-id="${LARGE_IDS.rack}"]`).click();
-    await expect(nameInput(app)).toHaveValue('Test PLC Rack 000');
+    await nameIs(app, 'Test PLC Rack 000');
   });
   await measure(app, rows, 'open a card in the rack', 1_500, async () => {
     await app.locator('#detail-panel .rack-slot-row[data-slot-num="1"] .rack-slot-hdr').click();
-    await expect(nameInput(app)).toHaveValue('Test DI Card 000-1');
+    await nameIs(app, 'Test DI Card 000-1');
   });
   await measure(app, rows, 'back to the rack', 1_500, async () => {
     await app.locator('#detail-panel #det-back').click();
-    await expect(nameInput(app)).toHaveValue('Test PLC Rack 000');
+    await nameIs(app, 'Test PLC Rack 000');
   });
   await measure(app, rows, 'move a card down (rewires switch ports)', 2_000, async () => {
     await app.locator('#detail-panel .rack-slot-dn[data-slot-num="1"]').click();
     await expect(app.locator('#detail-panel .rack-slot-row[data-slot-num="2"]')).toContainText('Test DI Card 000-1');
   });
 
+  await app.locator('#list-search').fill('Test Field Device 000-01'); // untimed
   await measure(app, rows, 'delete a field device (scrubs references)', 2_000, async () => {
-    await app.locator('#list-search').fill('Test Field Device 000-01');
     await app.locator('#app-main .card-delete-btn[data-id="asset-perf-fd-000-01"]').click();
     await app.locator('#confirm-yes').click();
     await expect(app.locator('#app-main .card[data-id="asset-perf-fd-000-01"]')).toHaveCount(0);
@@ -141,7 +155,7 @@ test('large plant: common interactions stay responsive', async ({ app, seedData,
   });
   await measure(app, rows, 'open an area', 1_500, async () => {
     await app.locator(`.area-card[data-id="${LARGE_IDS.area}"]`).click();
-    await expect(nameInput(app)).toHaveValue('Test Area 000');
+    await nameIs(app, 'Test Area 000');
   });
 
   report(rows, testInfo);

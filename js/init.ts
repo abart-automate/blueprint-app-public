@@ -9,7 +9,7 @@ import { applyLayoutTransition, loadEditHistory, navigate, renderHome, renderPag
 import { hideExportProgress, showExportProgress, updateProgress } from './export.js';
 import { initMediaThumbHydration } from './media.js';
 import { flushOrBlockPendingAutosave } from './renderers/detail.js';
-import { collectOrphanMedia, migrateInlineMedia } from './media-migration.js';
+import { collectOrphanMediaIfDue, migrateInlineMedia } from './media-migration.js';
 /* ============================================================
    INIT & PWA LIFECYCLE
    Depends on: db.js, state.js, utils.js, entity-config.js,
@@ -125,7 +125,7 @@ async function runMediaStorageUpgrade(): Promise<void> {
       showToast(`${result.damaged} photo(s) could not be read and are marked unavailable. ` +
         'Use Home → Restore Photos from Backup if you have a JSON export.', 'error');
     }
-    void collectOrphanMedia().catch(err => console.warn('Media cleanup failed:', err));
+    void collectOrphanMediaIfDue().catch(err => console.warn('Media cleanup failed:', err));
   } catch (err) {
     hideExportProgress();
     console.error('Photo storage upgrade failed:', err);

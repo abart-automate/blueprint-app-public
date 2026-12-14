@@ -438,6 +438,17 @@ export async function loadCache(storeNames: StoreName[]): Promise<void> {
   }));
 }
 
+/**
+ * A store's records as they are in IndexedDB right now — served from the cache
+ * unless something has written to the store since it was read (any write bumps
+ * its generation, see db.ts). Callers must treat the records as read-only and
+ * write changed copies.
+ */
+export async function freshRecords(name: StoreName): Promise<DbRecord[]> {
+  await loadCache([name]);
+  return state.cache[name] || [];
+}
+
 export async function refreshAll(): Promise<void> {
   await loadCache(['areas','panels','power','safety','networks','assets']);
 }

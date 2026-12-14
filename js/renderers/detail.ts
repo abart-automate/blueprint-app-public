@@ -3,10 +3,10 @@ import type { EntityConfig, EntityType, FieldDef, FormType } from '../entity-con
 import type { EditHistoryEntry } from '../state.js';
 import type { MediaRef } from '../media.js';
 
-import { getAll, getById, setSetting, upsert } from '../db.js';
+import { getById, setSetting, upsert } from '../db.js';
 import { mergeMediaChanges, remapSwitchPortSlots, withSlotUids } from '../integrity.js';
 import { ASSET_CLASS_NETWORK_PORTS, ASSIGN_STORE_MAP, CARD_TYPE_IO_TYPES, CARD_TYPE_NET_TYPES, CARD_TYPE_TERMINAL_TYPES, ENTITY, FORM_TYPE, ICON_BACK, ICON_CHEVRON, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_DUPLICATE, ICON_GRIP, ICON_RM, PLC_CARD_TYPE_FIELDS } from '../entity-config.js';
-import { confirm, el, refreshAll, showToast, state } from '../state.js';
+import { confirm, el, freshRecords, refreshAll, showToast, state } from '../state.js';
 import { attachFieldEmptyToggle, buildDetailCompletenessHtml, buildEnumOptions, buildLegacyNetworkPortRow, buildRefOptions, debounce, esc, formatNetworkPortLabels, getEffectiveFields, getEntityNetworkPorts, isSwitchAsset, itemTables, renumberSlots, resolveFieldOptions, resolveRefName, sortByName } from '../utils.js';
 import { entityHasMedia, loadMedia, revokeBlobUrlsInContainer, toMediaRefs } from '../media.js';
 import { IO_SIGNAL_OPTS, IO_WIRING_OPTS, renderItemTableDetail, renderMediaGallery, renderMediaSlot, renderNetworkPortsTableDetail, renderPowerBusTableDetail, renderSwitchNetworksTableDetail, renderSwitchPortsTableDetail } from './tables.js';
@@ -1586,7 +1586,7 @@ async function mutateRackSlots(rackId: string, mutate: (slots: any[]) => any[] |
       patchCacheRecord('assets', saved);
       // Switch ports address a card by (rack, slotNumber): move them with their
       // card, or unwire them if it was deleted.
-      for (const a of await getAll('assets')) {
+      for (const a of await freshRecords('assets')) {
         const ports = remapSwitchPortSlots(a.switchPorts, rackId, before, after);
         if (ports) patchCacheRecord('assets', await upsert('assets', { ...a, switchPorts: ports }));
       }

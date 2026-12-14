@@ -63,7 +63,7 @@ const media = await import('./media.js');
 const { _deserializeEntityMedia } = await import('./operations.js');
 const { estimateMediaBytes, getDefaultHeaders, getExportHeaders, _exportMedia } = await import('./export.js');
 const { mergeUpsert } = await import('./import.js');
-const { migrateInlineMedia, collectOrphanMedia, findOrphanMediaIds, ORPHAN_GRACE_MS } = await import('./media-migration.js');
+const { migrateInlineMedia, collectOrphanMedia, collectOrphanMediaIfDue, findOrphanMediaIds, ORPHAN_GRACE_MS, MEDIA_MIGRATION_DONE_KEY } = await import('./media-migration.js');
 const { planMediaRestore } = await import('./media-restore.js');
 const { buildJsonExportBlob, forEachMediaRecord, isJsonExportPayload } = await import('./json-format.js');
 const { readJsonExportFile } = await import('./json-export-reader.js');
@@ -359,6 +359,17 @@ describe('migration of pre-v4 inline media', () => {
     expect(await migrateInlineMedia(() => {})).toEqual({ migrated: 0, damaged: 0 });
   });
 
+  it('after a completed pass, later launches skip the scan', async () => {
+    expect(await migrateInlineMedia(() => {})).toEqual({ migrated: 0, damaged: 0 });
+    expect(storeOf('settings').get(MEDIA_MIGRATION_DONE_KEY)?.value).toBe(true);
+    // Not scanned again (records are never written inline any more).
+    storeOf('assets').set('late', { id: 'late', images: [{ blob: jpeg('late'), mimeType: 'image/jpeg' }] });
+    expect(await migrateInlineMedia(() => {})).toEqual({ migrated: 0, damaged: 0 });
+    // Clearing settings (Replace All / Clear All) brings the scan back.
+    storeOf('settings').delete(MEDIA_MIGRATION_DONE_KEY);
+    expect(await migrateInlineMedia(() => {})).toEqual({ migrated: 1, damaged: 0 });
+  });
+
   it('migrates checklist item media in the settings store', async () => {
     storeOf('settings').set('checklistItems', { id: 'checklistItems', value: [{ id: 'c1', label: 'Walkdown', images: [{ blob: jpeg('cl'), mimeType: 'image/jpeg' }] }] });
     await migrateInlineMedia(() => {});
@@ -444,5 +455,16 @@ describe('orphan media cleanup', () => {
     expect(await collectOrphanMedia()).toBe(1);
     expect(storeOf('media').has(kept.mediaId)).toBe(true);
     expect(storeOf('media').has(orphan.mediaId)).toBe(false);
+  });
+
+  it('collectOrphanMediaIfDue sweeps at most once per grace period', async () => {
+    const orphan = await stored('orphan');
+    storeOf('media').get(orphan.mediaId).createdAt = '2000-01-01T00:00:00Z';
+    const t = Date.parse('2026-06-01T00:00:00Z');
+    expect(await collectOrphanMediaIfDue(t)).toBe(1);
+    const again = await stored('orphan-2');
+    storeOf('media').get(again.mediaId).createdAt = '2000-01-01T00:00:00Z';
+    expect(await collectOrphanMediaIfDue(t + 60_000)).toBeNull(); // too soon
+    expect(await collectOrphanMediaIfDue(t + ORPHAN_GRACE_MS)).toBe(1);
   });
 });
