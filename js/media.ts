@@ -67,6 +67,9 @@ export interface MediaRow {
   id: string,
   blob: Blob,
   thumb?: Blob,
+  /** The bytes, stored instead of `blob`/`thumb` where the browser cannot store Blobs (see storeMediaRow). */
+  bytes?: ArrayBuffer,
+  thumbBytes?: ArrayBuffer,
   mimeType: string,
   width?: number,
   height?: number,
@@ -565,7 +568,7 @@ export async function saveNewMedia(item: NewMediaItem): Promise<MediaItem> {
     ...(thumb ? { thumb } : {}),
     ...(item.width ? { width: item.width, height: item.height } : {}),
   };
-  await insert('media', row);
+  await storeMediaRow(row);
   return { mediaId: row.id, mimeType: row.mimeType, width: row.width, height: row.height, size: row.size, blob, thumb };
 }
 
@@ -652,10 +655,50 @@ export async function loadEntityMedia(entity: MediaFields, read: (v: StoredMedia
   return { images: await read(images), slots: outSlots };
 }
 
+/**
+ * Set once a Blob write has failed: some WebKit builds (Safari Private
+ * Browsing on older iOS, Playwright's WebKit) reject Blobs in IndexedDB with
+ * "Error preparing Blob/File data to be stored in object store".
+ */
+let _blobsUnstorable = false;
+
+/** Same row, with its Blobs swapped for their bytes, which every browser can store. */
+async function asBytesRow(row: MediaRow): Promise<Record<string, any>> {
+  const { blob, thumb, ...rest } = row;
+  return {
+    ...rest,
+    bytes: await blob.arrayBuffer(),
+    ...(thumb ? { thumbBytes: await thumb.arrayBuffer() } : {}),
+  };
+}
+
+/** Inserts a media row, falling back to plain bytes where Blobs can't be stored. */
+async function storeMediaRow(row: MediaRow): Promise<void> {
+  if (!_blobsUnstorable) {
+    try { await insert('media', row); return; } catch (err) {
+      // Only the Blob failure falls through; quota and other errors stay errors.
+      if (!(err instanceof DOMException) || !/blob/i.test(err.message)) throw err;
+      _blobsUnstorable = true;
+    }
+  }
+  await insert('media', await asBytesRow(row));
+}
+
+/** A row as stored, with bytes-only rows turned back into Blobs. */
+function rowWithBlobs(r: Record<string, any>): MediaRow {
+  if (r.blob || !r.bytes) return r as MediaRow;
+  const { bytes, thumbBytes, ...rest } = r;
+  return {
+    ...rest,
+    blob: new Blob([bytes], { type: r.mimeType }),
+    ...(thumbBytes ? { thumb: new Blob([thumbBytes], { type: THUMB_TYPE }) } : {}),
+  } as MediaRow;
+}
+
 async function readMediaRows(ids: string[]): Promise<Map<string, MediaRow>> {
   const unique = [...new Set(ids)];
   const rows = await getMany('media', unique);
-  return new Map(rows.filter((r): r is MediaRow & Record<string, any> => r != null).map(r => [r.id, r as MediaRow]));
+  return new Map(rows.filter(r => r != null).map(r => [r!.id as string, rowWithBlobs(r!)]));
 }
 
 function itemFromRow(ref: MediaRef, row: MediaRow | undefined): MediaItem {

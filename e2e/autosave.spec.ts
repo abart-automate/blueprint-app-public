@@ -59,23 +59,52 @@ test('reordering slots keeps the rack edit made just before, and the reorder', a
   }, POLL).toEqual({ name: 'Test PLC Rack 1 (edited)', first: 'Test Spare Card' });
 });
 
+/**
+ * Types into the name field and clicks the named history entry's Undo in the
+ * same browser task, so the click always lands while the edit is still
+ * pending. (Between two Playwright steps the 1.1 s autosave can fire under
+ * load, add its own entry at the top of the list, and move the target.)
+ */
+async function editNameThenUndo(page: Page, name: string, entryLabel: string): Promise<void> {
+  await page.evaluate(({ name, entryLabel }) => {
+    const input = document.querySelector('#detail-panel #det-name-input') as HTMLInputElement;
+    input.value = name;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    const entry = [...document.querySelectorAll('#history-panel-list .history-entry')]
+      .find(e => e.querySelector('.history-entry-label')?.textContent === entryLabel);
+    (entry?.querySelector('.history-entry-undo') as HTMLElement).click();
+  }, { name, entryLabel });
+}
+
+const southEntry = (prevValue: string, ts: string, label = 'Test Area South — Name') =>
+  ({ type: 'areas', id: IDS.area2, field: 'name', prevValue, label, ts });
+
 test('undoing a history entry keeps an unrelated edit made just before', async ({ app }) => {
   // One prior change on the OTHER area, ready to undo.
-  await seed(app, {
-    settings: [{
-      id: 'editHistory',
-      value: [{ type: 'areas', id: IDS.area2, field: 'name', prevValue: 'Test Area South (old)', label: 'Test Area South — Name', ts: '2026-01-01T00:00:00.000Z' }],
-    } as Rec],
-  });
+  await seed(app, { settings: [{ id: 'editHistory', value: [southEntry('Test Area South (old)', '2026-01-01T00:00:00.000Z')] } as Rec] });
   await openFromList(app, 'areas', IDS.area);
-  await nameInput(app).fill('Test Area North (edited)');
   await app.locator('#history-toggle').click();
-  await app.locator('#history-panel-list .history-entry-undo').first().click();
+  await editNameThenUndo(app, 'Test Area North (edited)', 'Test Area South — Name');
 
   await expect.poll(async () => ({
     north: (await readRecord(app, 'areas', IDS.area))?.name,
     south: (await readRecord(app, 'areas', IDS.area2))?.name,
   }), POLL).toEqual({ north: 'Test Area North (edited)', south: 'Test Area South (old)' });
+});
+
+test('with the history full, undoing removes that entry, not the one the pending edit added', async ({ app }) => {
+  // EDIT_HISTORY_LIMIT (5) entries: saving the pending edit drops the oldest and shifts the rest.
+  const full = ['A', 'B', 'C', 'D', 'E'].map((v, i) =>
+    southEntry(`Test Area South (${v})`, `2026-01-0${i + 1}T00:00:00.000Z`, `Test Area South — Name ${v}`));
+  await seed(app, { settings: [{ id: 'editHistory', value: full } as Rec] });
+  await openFromList(app, 'areas', IDS.area);
+  await app.locator('#history-toggle').click();
+  await editNameThenUndo(app, 'Test Area North (edited)', 'Test Area South — Name E');
+
+  await expect.poll(async () => (await readRecord(app, 'areas', IDS.area2))?.name, POLL).toBe('Test Area South (E)');
+  await expect.poll(async () => ((await readRecord(app, 'settings', 'editHistory'))?.value as Array<{ prevValue: string }>)
+    .map(h => h.prevValue), POLL)
+    .toEqual(['Test Area South (B)', 'Test Area South (C)', 'Test Area South (D)', 'Test Area North']);
 });
 
 // 1×1 transparent PNG — synthetic, contains no image data of anything.

@@ -117,7 +117,8 @@ function writeTx<T>(stores: StoreName | StoreName[], work: (t: IDBTransaction) =
       result = work(t);
     } catch (err) { rej(err); return; }
     t.oncomplete = () => res(result);
-    t.onerror    = () => rej(t.error);
+    // The failed request carries the error; WebKit sets t.error only later, at abort.
+    t.onerror    = e => rej((e.target as IDBRequest | null)?.error ?? t.error);
     t.onabort    = () => rej(t.error ?? new DOMException('Transaction aborted', 'AbortError'));
   });
 }
@@ -151,11 +152,7 @@ export async function putRaw(name: StoreName, item: DbRecord): Promise<void> {
  * Used for media rows, which are insert-only by design.
  */
 export async function insert(name: StoreName, item: DbRecord): Promise<void> {
-  return new Promise((res, rej) => {
-    const req = tx(name, 'readwrite').add(item);
-    req.onsuccess = () => res();
-    req.onerror   = () => rej(req.error);
-  });
+  return writeTx(name, t => { t.objectStore(name).add(item); });
 }
 
 /** Reads several records by id in one transaction; missing ids resolve to null (order preserved). */
@@ -185,12 +182,9 @@ export async function getAllKeys(name: StoreName): Promise<string[]> {
 /** Deletes several records by id in one transaction. */
 export async function removeMany(name: StoreName, ids: string[]): Promise<void> {
   if (!ids.length) return;
-  return new Promise((res, rej) => {
-    const t = writeTransaction(name);
+  return writeTx(name, t => {
     const store = t.objectStore(name);
     ids.forEach(id => store.delete(id));
-    t.oncomplete = () => res();
-    t.onerror    = () => rej(t.error);
   });
 }
 

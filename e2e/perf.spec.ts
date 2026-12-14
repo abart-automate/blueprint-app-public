@@ -5,7 +5,8 @@ import { largePlant, LARGE_IDS } from './fixtures/large-plant.js';
 
 /**
  * Phase 4 — performance on a large synthetic plant (≈2,900 assets, see
- * fixtures/large-plant.ts). Desktop project only; wall-clock timings from the
+ * fixtures/large-plant.ts). Runs as the `perf` project, alone, after the other
+ * projects (npm run test:perf runs it by itself); wall-clock timings from the
  * test runner plus a count of full-store IndexedDB reads (getAll) per step,
  * which is the main thing that grows with data size.
  *
@@ -14,7 +15,8 @@ import { largePlant, LARGE_IDS } from './fixtures/large-plant.js';
  * magnitude, not noise. Results print as a table and attach to the report.
  */
 
-test.skip(({ browserName }, ) => browserName !== 'chromium');
+// Chromium only: CPU throttling (PERF_CPU_THROTTLE) uses the Chrome DevTools Protocol.
+test.skip(({ browserName }) => browserName !== 'chromium');
 test.describe.configure({ mode: 'serial' });
 test.setTimeout(120_000);
 
@@ -60,7 +62,6 @@ function report(rows: Row[], testInfo: TestInfo): void {
 }
 
 test('large plant: common interactions stay responsive', async ({ app, seedData, context }, testInfo) => {
-  test.skip(testInfo.project.name !== 'desktop', 'measured once, on the desktop layout');
   await context.addInitScript(COUNT_GETALL);
   if (THROTTLE > 1) {
     const cdp = await context.newCDPSession(app);

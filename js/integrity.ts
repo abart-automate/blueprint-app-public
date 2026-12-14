@@ -142,3 +142,47 @@ export function mergeMediaChanges<R extends { mediaId?: string }>(
   }
   return out;
 }
+
+/** JSON with object keys sorted, so rows compare equal regardless of key order. */
+function canonical(v: unknown): string {
+  return JSON.stringify(v, (_k, val) =>
+    val && typeof val === 'object' && !Array.isArray(val)
+      ? Object.fromEntries(Object.keys(val).sort().map(k => [k, val[k]]))
+      : val);
+}
+
+/**
+ * Three-way merge of one table (network ports, wiring rows, I/O points...)
+ * that two tabs may have edited at once. `baseline` is the table as this tab
+ * loaded it (or last saved it), `stored` is what is in the database now, and
+ * `local` is this tab's edited table.
+ *
+ * - This tab didn't touch the table: keep the stored one (another tab's edit survives).
+ * - Nobody else touched it: write this tab's table.
+ * - Both changed it, by editing rows in place and/or adding rows at the end:
+ *   merge row by row — each side's edited rows win, both sides' new rows are kept.
+ * - Otherwise (a row removed while the other side also changed the table), or
+ *   when both edited the same row differently: this tab's version wins and
+ *   `conflict` is true so the caller can tell the user.
+ */
+export function mergeTableRows<R>(
+  stored: readonly R[] | undefined,
+  baseline: readonly R[] | undefined,
+  local: readonly R[] | undefined,
+): { rows: R[], conflict: boolean } {
+  const s = stored || [], b = baseline || [], l = local || [];
+  const eq = (x: unknown, y: unknown) => canonical(x) === canonical(y);
+  if (eq(l, b)) return { rows: [...s], conflict: false };
+  if (eq(s, b) || eq(s, l)) return { rows: [...l], conflict: false };
+  if (s.length < b.length || l.length < b.length) return { rows: [...l], conflict: true };
+
+  let conflict = false;
+  const rows: R[] = [];
+  for (let i = 0; i < b.length; i++) {
+    if (eq(l[i], b[i])) rows.push(s[i]);
+    else if (eq(s[i], b[i]) || eq(s[i], l[i])) rows.push(l[i]);
+    else { rows.push(l[i]); conflict = true; }
+  }
+  rows.push(...s.slice(b.length), ...l.slice(b.length));
+  return { rows, conflict };
+}

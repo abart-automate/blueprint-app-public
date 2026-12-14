@@ -4,7 +4,7 @@ import type { EditHistoryEntry } from '../state.js';
 import type { MediaRef } from '../media.js';
 
 import { getById, setSetting, upsert } from '../db.js';
-import { mergeMediaChanges, remapSwitchPortSlots, withSlotUids } from '../integrity.js';
+import { mergeMediaChanges, mergeTableRows, remapSwitchPortSlots, withSlotUids } from '../integrity.js';
 import { ASSET_CLASS_NETWORK_PORTS, ASSIGN_STORE_MAP, CARD_TYPE_IO_TYPES, CARD_TYPE_NET_TYPES, CARD_TYPE_TERMINAL_TYPES, ENTITY, FORM_TYPE, ICON_BACK, ICON_CHEVRON, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_DUPLICATE, ICON_GRIP, ICON_RM, PLC_CARD_TYPE_FIELDS } from '../entity-config.js';
 import { confirm, el, freshRecords, refreshAll, showToast, state } from '../state.js';
 import { attachFieldEmptyToggle, buildDetailCompletenessHtml, buildEnumOptions, buildLegacyNetworkPortRow, buildRefOptions, debounce, esc, formatNetworkPortLabels, getEffectiveFields, getEntityNetworkPorts, isSwitchAsset, itemTables, renumberSlots, resolveFieldOptions, resolveRefName, sortByName } from '../utils.js';
@@ -70,6 +70,8 @@ export async function renderSlotDetail(savedScroll: number): Promise<void> {
   }
   // Network ports state is always reset (Controller/Communication cards) — safe to do unconditionally.
   state.detailSlotNetworkPorts = (slot.networkPorts || []).map((p: any) => ({ ...p }));
+  const builtSlot = buildSlotDetailItem(rack, slotNumber as number);
+  _tableBaseline = builtSlot ? snapshotTables(builtSlot.updatedSlot, SLOT_TABLE_KEYS) : {};
 
   /* ------------------------------------------------------------------
      Build editable field rows.
@@ -453,6 +455,7 @@ export async function renderEntityDetail(savedScroll: number): Promise<void> {
       ? item.networkPorts.map((r: any) => ({ ...r }))
       : (item.networkId ? [buildLegacyNetworkPortRow(item)] : []);
   }
+  _tableBaseline = snapshotTables(buildDetailItem(type, item), entityTableKeys(type, item));
 
   /* ------------------------------------------------------------------
      Build field rows grouped by section.
@@ -1273,6 +1276,47 @@ function patchCacheRecord(type: EntityType, saved: DbRecord): void {
   (state.refs[type] as Record<string, DbRecord>)[saved.id as string] = saved;
 }
 
+/**
+ * Each table (ports, wiring, I/O points...) as this tab loaded it, or as it
+ * last saved it. Autosave merges against it (mergeTableRows), so saving one
+ * field never reverts table rows another tab changed meanwhile.
+ */
+let _tableBaseline: Record<string, any[]> = {};
+
+const SLOT_TABLE_KEYS = ['ioPoints', 'powerBus', 'terminalWiring', 'networkPorts'];
+
+/** The table keys buildDetailItem() writes for this record. */
+function entityTableKeys(type: EntityType, item: DbRecord): string[] {
+  const keys = itemTables(type, item).map(t => t.key);
+  if (type === 'assets' && isSwitchAsset(item.assetClass, item.assetSubclass)) keys.push('switchNetworks', 'switchPorts');
+  if (type === 'assets' && ASSET_CLASS_NETWORK_PORTS.has(item.assetClass)) keys.push('networkPorts');
+  return keys;
+}
+
+function snapshotTables(rec: Record<string, any>, keys: string[]): Record<string, any[]> {
+  const out: Record<string, any[]> = {};
+  for (const k of keys) out[k] = structuredClone(rec[k] || []);
+  return out;
+}
+
+/**
+ * Merges this tab's tables in `built` with what is stored now, against
+ * _tableBaseline. Returns the record to write, the keys both tabs changed
+ * (this tab's version kept) and this tab's own tables, which become the new
+ * baseline once the write lands.
+ */
+function mergeConcurrentTables<T extends Record<string, any>>(stored: Record<string, any>, built: T): { merged: T, conflicts: string[], local: Record<string, any[]> } {
+  const merged: Record<string, any> = { ...built };
+  const conflicts: string[] = [];
+  const local = snapshotTables(built, Object.keys(_tableBaseline));
+  for (const [key, baseline] of Object.entries(_tableBaseline)) {
+    const { rows, conflict } = mergeTableRows(stored[key], baseline, built[key]);
+    merged[key] = rows;
+    if (conflict) conflicts.push(key);
+  }
+  return { merged: merged as T, conflicts, local };
+}
+
 /** upsert() + patch cache — the thin persist step used by every autosave tick. */
 export async function persistDetailItem(type: EntityType, item: DbRecord): Promise<DbRecord> {
   const saved = await upsert(type, item);
@@ -1674,7 +1718,10 @@ async function autosaveTickJob(): Promise<DetailValidationResult> {
     const gen = _editGeneration;
     const beforeSlot = rack.slots?.find((s: any) => s.slotNumber === slotNumber);
     const built = buildSlotDetailItem(rack, slotNumber as number);
-    if (!built) return done(gen);
+    if (!built || !beforeSlot) return done(gen);
+    const { merged: updatedSlot, conflicts, local } = mergeConcurrentTables(beforeSlot, built.updatedSlot);
+    built.updatedSlot = updatedSlot;
+    built.slots = built.slots.map((s: any) => (s.slotNumber === slotNumber ? updatedSlot : s));
     // Same IP-uniqueness rule as every other asset (previously cards skipped it).
     const ipError = validateSlotUniqueIp(id, built.updatedSlot, state.cache.assets || []);
     clearAllFieldInvalidMarks();
@@ -1685,11 +1732,11 @@ async function autosaveTickJob(): Promise<DetailValidationResult> {
     }
     const saved = await upsert('assets', { ...rack, slots: built.slots });
     patchCacheRecord('assets', saved);
-    if (beforeSlot) {
-      const diffs       = diffSlotEditableKeys(beforeSlot, built.updatedSlot);
-      const recordLabel = `${rack.name || 'PLC Rack'} — Slot ${slotNumber}${built.updatedSlot.name ? ` (${built.updatedSlot.name})` : ''}`;
-      pushEditHistoryEntries(type, id, recordLabel, diffs, f => resolveSlotFieldLabel(built.updatedSlot, f), slotNumber as number, beforeSlot.uid);
-    }
+    if (session === _sessionId) _tableBaseline = local;
+    reportTableConflicts(conflicts, f => resolveSlotFieldLabel(updatedSlot, f));
+    const diffs       = diffSlotEditableKeys(beforeSlot, updatedSlot);
+    const recordLabel = `${rack.name || 'PLC Rack'} — Slot ${slotNumber}${updatedSlot.name ? ` (${updatedSlot.name})` : ''}`;
+    pushEditHistoryEntries(type, id, recordLabel, diffs, f => resolveSlotFieldLabel(updatedSlot, f), slotNumber as number, beforeSlot.uid);
     return done(gen);
   }
 
@@ -1699,7 +1746,7 @@ async function autosaveTickJob(): Promise<DetailValidationResult> {
   if (!item) return done(_editGeneration);
 
   const gen    = _editGeneration;
-  const built  = buildDetailItem(entityType, item);
+  const { merged: built, conflicts, local } = mergeConcurrentTables(item, buildDetailItem(entityType, item));
   const result = validateDetailItem(entityType, built);
   clearAllFieldInvalidMarks();
   if (!result.ok) {
@@ -1709,6 +1756,8 @@ async function autosaveTickJob(): Promise<DetailValidationResult> {
 
   const diffs = diffEntityEditableKeys(entityType, item, built);
   await persistDetailItem(entityType, built);
+  if (session === _sessionId) _tableBaseline = local;
+  reportTableConflicts(conflicts, f => resolveEntityFieldLabel(entityType, built, f));
   // Same rule as the sheet form: a panel's assets follow it to its new area.
   if (entityType === 'panels' && (built.areaId || '') !== (item.areaId || '')) {
     for (const a of await cascadePanelAreaToAssets(id, built.areaId)) patchCacheRecord('assets', a);
@@ -1716,6 +1765,12 @@ async function autosaveTickJob(): Promise<DetailValidationResult> {
   const recordLabel = built.name || item.name || ENTITY[entityType].label;
   pushEditHistoryEntries(type, id, recordLabel, diffs, f => resolveEntityFieldLabel(entityType, built, f));
   return done(gen);
+}
+
+/** Tells the user when another tab edited the same table rows at the same time. */
+function reportTableConflicts(keys: string[], label: (field: string) => string): void {
+  if (!keys.length) return;
+  showToast(`${keys.map(label).join(', ')} also changed in another tab. Your edits were kept.`, 'warning');
 }
 
 /** Queues one autosave tick behind any write already in flight. */

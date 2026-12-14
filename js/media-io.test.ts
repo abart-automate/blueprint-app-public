@@ -30,6 +30,8 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 /* ---- In-memory db.ts ---- */
 const stores = new Map<string, Map<string, any>>();
+/** Mimics WebKit builds that refuse Blobs in IndexedDB (see storeMediaRow). */
+let rejectBlobs = false;
 const storeOf = (name: string) => {
   if (!stores.has(name)) stores.set(name, new Map());
   return stores.get(name)!;
@@ -42,6 +44,7 @@ vi.mock('./db.js', async importOriginal => {
     getById: async (name: string, id: string) => storeOf(name).get(id) ?? null,
     getMany: async (name: string, ids: string[]) => ids.map(id => storeOf(name).get(id) ?? null),
     insert: async (name: string, item: any) => {
+      if (rejectBlobs && item.blob instanceof Blob) throw new DOMException('Error preparing Blob/File data to be stored in object store', 'UnknownError');
       if (storeOf(name).has(item.id)) throw new Error('ConstraintError');
       storeOf(name).set(item.id, item);
     },
@@ -466,5 +469,34 @@ describe('orphan media cleanup', () => {
     storeOf('media').get(again.mediaId).createdAt = '2000-01-01T00:00:00Z';
     expect(await collectOrphanMediaIfDue(t + 60_000)).toBeNull(); // too soon
     expect(await collectOrphanMediaIfDue(t + ORPHAN_GRACE_MS)).toBe(1);
+  });
+});
+
+// Last in the file: once a Blob write fails, media.ts stores bytes for the rest of the session.
+describe('browsers that cannot store Blobs in IndexedDB', () => {
+  it('other write errors are not swallowed', async () => {
+    const err = new DOMException('Quota exceeded', 'QuotaExceededError');
+    const db = await import('./db.js');
+    const spy = vi.spyOn(db, 'insert').mockRejectedValueOnce(err);
+    await expect(media.saveNewMedia({ blob: jpeg('x'), mimeType: 'image/jpeg' })).rejects.toBe(err);
+    spy.mockRestore();
+  });
+
+  it('stores the bytes instead and reads them back as the same photo', async () => {
+    rejectBlobs = true;
+    try {
+      const item = await media.saveNewMedia({ blob: jpeg('safari-bytes'), mimeType: 'image/jpeg', thumb: new Blob(['t'], { type: 'image/webp' }) });
+      const row = storeOf('media').get(item.mediaId);
+      expect(row.blob).toBeUndefined();
+      expect(row.bytes).toBeInstanceOf(ArrayBuffer);
+
+      const [loaded] = await media.loadMedia([{ mediaId: item.mediaId, mimeType: 'image/jpeg' }]);
+      expect(loaded.missing).toBeFalsy();
+      expect(await loaded.blob!.text()).toBe('safari-bytes');
+      expect(loaded.blob!.type).toBe('image/jpeg');
+      expect(await loaded.thumb!.text()).toBe('t');
+    } finally {
+      rejectBlobs = false;
+    }
   });
 });

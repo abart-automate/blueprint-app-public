@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { mergeMediaChanges, withSlotUids, remapSwitchPortSlots, stripDeletedRefs } from './integrity.js';
+import { mergeMediaChanges, mergeTableRows, withSlotUids, remapSwitchPortSlots, stripDeletedRefs } from './integrity.js';
 
 describe('withSlotUids', () => {
   it('keeps existing uids and mints missing ones', () => {
@@ -101,5 +101,52 @@ describe('mergeMediaChanges', () => {
 
   it('never duplicates a photo already stored', () => {
     expect(mergeMediaChanges([r('x')], [], [r('x')]).map(m => m.mediaId)).toEqual(['x']);
+  });
+});
+
+describe('mergeTableRows', () => {
+  const row = (port: string, ip = '') => ({ port, ip });
+  const base = [row('P1'), row('P2')];
+
+  it('keeps the stored table when this tab did not change it', () => {
+    const stored = [row('P1'), row('P2'), row('P3')];
+    expect(mergeTableRows(stored, base, base)).toEqual({ rows: stored, conflict: false });
+  });
+
+  it('writes this tab\'s table when nobody else changed it', () => {
+    const local = [row('P1', '192.0.2.1')];
+    expect(mergeTableRows(base, base, local)).toEqual({ rows: local, conflict: false });
+  });
+
+  it('ignores key order when deciding what changed', () => {
+    const reordered = [{ ip: '', port: 'P1' }, { ip: '', port: 'P2' }];
+    const stored = [row('P1'), row('P2'), row('P3')];
+    expect(mergeTableRows(stored, base, reordered).rows).toEqual(stored);
+  });
+
+  it('merges edits to different rows and keeps rows both tabs added', () => {
+    const stored = [row('P1', '192.0.2.10'), row('P2'), row('THEIRS')];
+    const local  = [row('P1'), row('P2', '192.0.2.20'), row('MINE')];
+    expect(mergeTableRows(stored, base, local)).toEqual({
+      rows: [row('P1', '192.0.2.10'), row('P2', '192.0.2.20'), row('THEIRS'), row('MINE')],
+      conflict: false,
+    });
+  });
+
+  it('flags a conflict when both tabs changed the same row, keeping this tab\'s value', () => {
+    const stored = [row('P1', '192.0.2.10'), row('P2')];
+    const local  = [row('P1', '192.0.2.99'), row('P2')];
+    expect(mergeTableRows(stored, base, local)).toEqual({ rows: local, conflict: true });
+  });
+
+  it('treats identical edits on both sides as no conflict', () => {
+    const same = [row('P1', '192.0.2.5'), row('P2')];
+    expect(mergeTableRows(same, base, same)).toEqual({ rows: same, conflict: false });
+  });
+
+  it('falls back to this tab\'s table, flagged, when a row was removed and the other tab also changed it', () => {
+    const stored = [row('P1'), row('P2'), row('P3')];
+    const local  = [row('P1')];
+    expect(mergeTableRows(stored, base, local)).toEqual({ rows: local, conflict: true });
   });
 });

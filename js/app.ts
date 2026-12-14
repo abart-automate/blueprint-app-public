@@ -648,7 +648,10 @@ export async function undoHistoryEntry(idx: number): Promise<void> {
   });
 
   await refreshAll();
-  state.editHistory.splice(idx, 1);
+  // By identity, not idx: the flush above may have added an entry and, with
+  // the history full, dropped the oldest, which shifts every index.
+  const at = state.editHistory.indexOf(entry);
+  if (at !== -1) state.editHistory.splice(at, 1);
   await setSetting('editHistory', state.editHistory);
   refreshHistoryUi();
   if (!applied) {

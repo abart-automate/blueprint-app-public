@@ -2,10 +2,7 @@ name: Deploy to GitHub Pages
 
 on:
   push:
-    # The live site is currently configured to build from ts-refactor (not yet
-    # merged to master) — build from wherever the merge target is, plus master
-    # once it lands there.
-    branches: [master, ts-refactor]
+    branches: [master]
   workflow_dispatch:
 
 permissions:
