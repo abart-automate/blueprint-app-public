@@ -2,9 +2,9 @@ import type { ItemTableRow, NetworkPortRow, UntypedTableRow } from '../state.js'
 import type { MediaItem } from '../media.js';
 import type { NetworkPortEntry } from '../utils.js';
 
-import { CARD_TYPE_NET_TYPES, ENTITY, ICON_RM } from '../entity-config.js';
+import { CARD_TYPE_NET_TYPES, ENTITY, ICON_RM, SWITCH_VLAN_LIMITS } from '../entity-config.js';
 import { $, showToast, state } from '../state.js';
-import { buildNetworkOptions, errorMessage, esc, getEntityNetworkPorts, getIpPrefix, getNetworkAddrFields } from '../utils.js';
+import { buildNetworkOptions, errorMessage, esc, getEntityNetworkPorts, getIpPrefix, getNetworkAddrFields, isMalformedAddress, nextPortNumber, nextSwitchPortName } from '../utils.js';
 import { CAMERA_ACCEPT, LIBRARY_ACCEPT, createMediaUrl, isVideoMime, processMediaFile, revokeBlobUrlsInContainer, saveNewMedia } from '../media.js';
 import { openMediaLightbox } from '../lightbox.js';
 /* ============================================================
@@ -191,20 +191,99 @@ export function buildNetworkAddrFieldsHtml(row: Record<string, any>, networkId: 
   const net    = state.refs.networks?.[networkId ?? ''];
   const fields = getNetworkAddrFields(networkId); // utils.js — resolves network type → field defs
   return fields.map(f => {
-    let val = row[f.key] || '';
-    // Pre-fill the IP address prefix from the network's configured range when the field is empty
-    if (!val && f.key === 'ipAddress') val = getIpPrefix(net?.ipRange) || '';
+    const val = row[f.key] || '';
+    // The network's IP range prefix (e.g. "198.51.100.") is a hint in the
+    // placeholder, and is typed in for the user when they focus an empty field
+    // (wireAddrFields). It used to be the input's value, which looked saved but
+    // never was, so the field came back empty (NET-13).
+    const prefix = f.key === 'ipAddress' ? getIpPrefix(net?.ipRange) : '';
+    // Each address control sits in a <label> with a visible caption: a filled
+    // port otherwise showed three bare values with nothing saying which was the
+    // IP, the subnet or the gateway, and screen readers had only a placeholder (NET-11).
+    const captioned = (control: string) =>
+      `<label class="sn-addr-field"><span class="sn-addr-cap">${esc(f.label)}</span>${control}</label>`;
     if (f.type === 'enum') {
-      return `<select class="f-select sn-addr" data-idx="${idx}" data-key="${f.key}">
+      return captioned(`<select class="f-select sn-addr" data-idx="${idx}" data-key="${f.key}">
         <option value="">— ${esc(f.label)} —</option>
         ${(f.options || []).map(o => `<option value="${o}"${o === val ? ' selected' : ''}>${esc(o)}</option>`).join('')}
-      </select>`;
+      </select>`);
     }
-    return `<input class="f-input sn-addr" type="text" placeholder="${esc(f.label)}" data-idx="${idx}" data-key="${f.key}" value="${esc(val)}">`;
+    const bad = isMalformedAddress(f.key, row[f.key]);
+    const placeholder = prefix ? `${f.label} (${prefix}…)` : f.label;
+    return captioned(`<input class="f-input sn-addr${bad ? ' field-invalid' : ''}" type="text" placeholder="${esc(placeholder)}" data-idx="${idx}" data-key="${f.key}" value="${esc(val)}"${prefix ? ` data-prefix="${esc(prefix)}"` : ''}${bad ? ` title="${MALFORMED_IP_HINT}"` : ''}>`);
   }).join('');
 }
 
+const MALFORMED_IP_HINT = 'Not a valid IP address (e.g. 192.0.2.10)';
+
+/**
+ * Wires the address inputs/selects built by buildNetworkAddrFieldsHtml (switch
+ * VLAN and network-port tables). Values are stored trimmed, so a stray space
+ * can't slip past the duplicate-IP check. A malformed IPv4 value is flagged
+ * when the user leaves the field (and unflagged as soon as it's valid) as a
+ * warning only: it still saves (NET-09).
+ * @param write - Stores one key's value into the table row at `idx`
+ */
+function wireAddrFields(container: HTMLElement, write: (idx: number, key: string, value: string) => void, onDirty: (() => void) | null): void {
+  container.querySelectorAll('.sn-addr').forEach(el0 => {
+    const el = el0 as HTMLInputElement | HTMLSelectElement;
+    const key = el.dataset.key as string;
+    const flag = (on: boolean) => {
+      el.classList.toggle('field-invalid', on);
+      if (on) el.title = MALFORMED_IP_HINT; else el.removeAttribute('title');
+    };
+    const prefix = el.dataset.prefix;
+    el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => {
+      // A whole address pasted after the typed-in prefix ("198.51.100." +
+      // "198.51.100.30") replaces it rather than doubling it.
+      if (prefix && el.value.startsWith(prefix) && el.value.slice(prefix.length).split('.').length === 4) {
+        el.value = el.value.slice(prefix.length);
+      }
+      write(Number(el.dataset.idx), key, el.value.trim());
+      if (!isMalformedAddress(key, el.value)) flag(false);
+      onDirty?.();
+    });
+    el.addEventListener('change', () => flag(isMalformedAddress(key, el.value)));
+
+    // IP range prefix (NET-13): typed in on focus of an empty field, removed again
+    // on leaving if nothing was added, so only a real address is ever kept.
+    if (prefix && el instanceof HTMLInputElement) {
+      el.addEventListener('focus', () => { if (!el.value) el.value = prefix; });
+      el.addEventListener('blur', () => { if (el.value === prefix) el.value = ''; });
+    }
+  });
+}
+
 /* ---- SWITCH NETWORKS TABLE ---- */
+
+/**
+ * True when the device a switch port is wired to (an asset, or a PLC card when
+ * slotNumber is set) is not on `networkId`. Only positive evidence counts: a
+ * device with no network ports at all is left wired rather than guessed at.
+ */
+function wiredDeviceOffNetwork(p: UntypedTableRow, networkId: string): boolean {
+  if (!p.assetId) return false;
+  const asset = state.refs.assets?.[p.assetId];
+  if (!asset) return false;
+  const holder = asset.assetClass === 'PLC'
+    ? ((asset.slots || []) as any[]).find(s => s.slotNumber === p.slotNumber)
+    : asset;
+  const devicePorts = holder ? getEntityNetworkPorts(holder) : [];
+  return devicePorts.length > 0 && !devicePorts.some(dp => dp.networkId === networkId);
+}
+
+/**
+ * Moves a switch port to another network, unwiring its device if that device
+ * isn't on the new network. Shared by the per-port network picker and the VLAN
+ * table's change cascade, so both treat the wired device the same way (NET-06).
+ */
+function moveSwitchPort(p: UntypedTableRow, networkId: string): void {
+  if (wiredDeviceOffNetwork(p, networkId)) {
+    p.assetId    = '';
+    p.slotNumber = null;
+  }
+  p.networkId = networkId;
+}
 
 /**
  * Shared implementation for the editable switch-network-connections table.
@@ -238,25 +317,21 @@ export function _renderSwitchNetworksTable(
   );
   const rmIcon = ICON_RM;
 
-  // Subclass-based VLAN limits:
-  //   Router    → max 2 VLANs (WAN + LAN)
-  //   Unmanaged → max 1 VLAN  (single network assignment only)
-  //   Managed   → unlimited
+  // Subclass-based VLAN limits (SWITCH_VLAN_LIMITS): Router 2 (WAN + LAN),
+  // Unmanaged 1 (single network assignment only), Managed unlimited.
   const resolvedSubclass = assetSubclass ?? ($('f-assetSubclass') as HTMLInputElement | null)?.value;
-  const isRouter       = resolvedSubclass === 'Router';
   const isUnmanaged    = resolvedSubclass === 'Unmanaged';
-  const atRouterMax    = isRouter    && rows.length >= 2;
-  const atUnmanagedMax = isUnmanaged && rows.length >= 1;
-  const atVlanMax      = atRouterMax || atUnmanagedMax;
+  const vlanLimit      = SWITCH_VLAN_LIMITS[resolvedSubclass ?? ''];
+  const atVlanMax      = vlanLimit != null && rows.length >= vlanLimit;
 
   let html = rows.map((r, i) => `
     <div class="sn-network-row" data-idx="${i}">
       <div class="sn-network-row-top">
-        <select class="f-select sn-network" data-idx="${i}">
+        <select class="f-select sn-network" data-idx="${i}" aria-label="VLAN ${i + 1} network">
           <option value="">— Select Network —</option>
           ${makeNetOpts(r.networkId)}
         </select>
-        <button type="button" class="wiring-rm-btn sn-rm" data-idx="${i}">${rmIcon}</button>
+        <button type="button" class="wiring-rm-btn sn-rm" data-idx="${i}" aria-label="Remove VLAN ${i + 1}">${rmIcon}</button>
       </div>
       ${buildNetworkAddrFieldsHtml(r, r.networkId, i)}
     </div>`).join('');
@@ -272,25 +347,21 @@ export function _renderSwitchNetworksTable(
       const idx  = Number(sel.dataset.idx);
       // Clear address fields when network changes — they are network-specific
       const keys = Object.keys(networks[idx]).filter(k => k !== 'networkId');
+      const oldNetId = networks[idx].networkId;
       keys.forEach(k => delete networks[idx][k]);
       networks[idx].networkId = sel.value;
-      // Unmanaged: cascade the VLAN change to all ports so they stay in sync with the single VLAN
-      if (isUnmanaged) {
-        ports.forEach(p => { p.networkId = sel.value; });
+      // The ports on this VLAN follow it to the new network (on Unmanaged, that is
+      // every port: it has one VLAN). Before, Managed/Router ports stayed on the old
+      // network, which was no longer a VLAN of this switch (NET-06).
+      for (const p of ports) {
+        if (isUnmanaged || (oldNetId && p.networkId === oldNetId)) moveSwitchPort(p, sel.value);
       }
       onDirty?.();
       doRerender();
     });
   });
 
-  container.querySelectorAll('.sn-addr').forEach(addrEl0 => {
-    const addrEl = addrEl0 as HTMLInputElement | HTMLSelectElement;
-    const ev = addrEl.tagName === 'SELECT' ? 'change' : 'input';
-    addrEl.addEventListener(ev, () => {
-      networks[Number(addrEl.dataset.idx)][addrEl.dataset.key as string] = addrEl.value;
-      onDirty?.();
-    });
-  });
+  wireAddrFields(container, (idx, key, value) => { networks[idx][key] = value; }, onDirty);
 
   container.querySelectorAll('.sn-rm').forEach(btn0 => {
     const btn = btn0 as HTMLElement;
@@ -411,7 +482,22 @@ export function _renderSwitchPortsTable(
     (!networkId || p.networkId === networkId)
   );
 
-  const makeDeviceOpts = (networkId: string | null, selectedId: string | undefined) => {
+  // Devices (or PLC cards) already wired to another port of this switch, by
+  // option value → that port's name. Offered disabled, so one device can't be
+  // wired to several ports by mistake (NET-15).
+  const optValue = (p: UntypedTableRow) => (p.assetId && p.slotNumber != null) ? `${p.assetId}|${p.slotNumber}` : p.assetId;
+  const wiredElsewhere = (rowIdx: number) => new Map(ports
+    .map((p, i) => [i, p] as const)
+    .filter(([i, p]) => i !== rowIdx && p.assetId)
+    .map(([i, p]) => [optValue(p), p.portName || `Port ${i + 1}`]));
+
+  const makeDeviceOpts = (networkId: string | null, selectedId: string | undefined, rowIdx: number) => {
+    const taken = wiredElsewhere(rowIdx);
+    const option = (val: string, label: string) => {
+      const on = taken.get(val);
+      const attr = val === selectedId ? ' selected' : on ? ' disabled' : '';
+      return `<option value="${val}"${attr}>${esc(label)}${on && val !== selectedId ? ` (on ${esc(on)})` : ''}</option>`;
+    };
     const opts: string[] = [];
     for (const a of (state.cache.assets || [])) {
       if (a.id === excludeId) continue;
@@ -420,39 +506,38 @@ export function _renderSwitchPortsTable(
           CARD_TYPE_NET_TYPES.has(s.cardType) && isEthernetMatch(getEntityNetworkPorts(s), networkId)
         );
         for (const s of matchingSlots) {
-          const val   = `${a.id}|${s.slotNumber}`;
-          const label = `${a.name} — Slot ${s.slotNumber}${s.name ? ` (${s.name})` : ''}`;
-          opts.push(`<option value="${val}"${val === selectedId ? ' selected' : ''}>${esc(label)}</option>`);
+          opts.push(option(`${a.id}|${s.slotNumber}`, `${a.name} — Slot ${s.slotNumber}${s.name ? ` (${s.name})` : ''}`));
         }
       } else {
         if (!isEthernetMatch(getEntityNetworkPorts(a), networkId)) continue;
-        opts.push(`<option value="${a.id}"${a.id === selectedId ? ' selected' : ''}>${esc(a.name)}</option>`);
+        opts.push(option(a.id as string, a.name));
       }
     }
     return opts.join('');
   };
 
   let html = rows.map((r, i) => {
-    const selId = (r.assetId && r.slotNumber != null) ? `${r.assetId}|${r.slotNumber}` : r.assetId;
+    const selId = optValue(r);
     // Unmanaged ports are auto-assigned to the single VLAN; no per-row network picker is shown.
     // Managed/Router ports show a picker so the user can assign each port to a specific VLAN.
     const effectiveNetId  = isUnmanaged ? autoNetId : r.networkId;
+    const portLabel       = r.portName || `Port ${i + 1}`;   // names this row's controls for screen readers
     const networkPickerHtml = isUnmanaged
       ? ''
-      : `<select class="f-select sp-network" data-idx="${i}">
+      : `<select class="f-select sp-network" data-idx="${i}" aria-label="${esc(portLabel)} network">
           <option value="">— Network —</option>
           ${makeNetOpts(r.networkId)}
         </select>`;
     return `
     <div class="sp-port-row">
       <div class="sp-port-row-top">
-        <input class="f-input sp-port" type="text" placeholder="Port ${i + 1}" data-idx="${i}" value="${esc(r.portName || '')}">
-        <button type="button" class="wiring-rm-btn sp-rm" data-idx="${i}">${rmIcon}</button>
+        <input class="f-input sp-port" type="text" placeholder="Port ${i + 1}" data-idx="${i}" value="${esc(r.portName || '')}" aria-label="Port name">
+        <button type="button" class="wiring-rm-btn sp-rm" data-idx="${i}" aria-label="Remove ${esc(portLabel)}">${rmIcon}</button>
       </div>
       ${networkPickerHtml}
-      <select class="f-select sp-device" data-idx="${i}">
+      <select class="f-select sp-device" data-idx="${i}" aria-label="Device on ${esc(portLabel)}">
         <option value="">— No Connection —</option>
-        ${makeDeviceOpts(effectiveNetId, selId)}
+        ${makeDeviceOpts(effectiveNetId, selId, i)}
       </select>
     </div>`;
   }).join('');
@@ -477,34 +562,13 @@ export function _renderSwitchPortsTable(
       const idx      = Number(sel.dataset.idx);
       const newNetId = sel.value;
       const p        = ports[idx];
-      // Clear the device selection when network changes and it no longer matches.
-      // Only acts when we have positive evidence of a mismatch (the asset/slot
-      // has network ports and none of them match) — if it has no port info at
-      // all, leave the assignment alone rather than guessing.
-      if (p.assetId) {
-        const asset = state.refs.assets?.[p.assetId];
-        if (asset?.assetClass === 'PLC') {
-          const slot = ((asset.slots || []) as any[]).find(s => s.slotNumber === p.slotNumber);
-          const slotPorts = slot ? getEntityNetworkPorts(slot) : [];
-          if (slotPorts.length && !slotPorts.some(sp => sp.networkId === newNetId)) {
-            p.assetId    = '';
-            p.slotNumber = null;
-          }
-        } else if (asset) {
-          const assetPorts = getEntityNetworkPorts(asset);
-          if (assetPorts.length && !assetPorts.some(ap => ap.networkId === newNetId)) {
-            p.assetId = '';
-          }
-        }
-      }
-      p.networkId = newNetId;
+      moveSwitchPort(p, newNetId);
       onDirty?.();
       // Update device dropdown in-place without full re-render for snappier UX
       const row       = container.querySelectorAll('.sp-port-row')[idx];
       const deviceSel = row?.querySelector('.sp-device');
       if (deviceSel) {
-        const selId = (p.assetId && p.slotNumber != null) ? `${p.assetId}|${p.slotNumber}` : p.assetId;
-        deviceSel.innerHTML = `<option value="">— No Connection —</option>${makeDeviceOpts(newNetId, selId)}`;
+        deviceSel.innerHTML = `<option value="">— No Connection —</option>${makeDeviceOpts(newNetId, optValue(p), idx)}`;
       }
     });
   });
@@ -523,6 +587,7 @@ export function _renderSwitchPortsTable(
         ports[idx].slotNumber = null;
       }
       onDirty?.();
+      doRerender();   // other rows' lists grey out the device just wired here
     });
   });
 
@@ -537,9 +602,8 @@ export function _renderSwitchPortsTable(
   });
 
   container.querySelector('.sp-add')?.addEventListener('click', () => {
-    const num = ports.length + 1;
     // Unmanaged: pre-assign the single VLAN; Managed/Router: leave blank for the user to pick
-    ports.push({ portName: `Port ${num}`, networkId: autoNetId || '', assetId: '', slotNumber: null });
+    ports.push({ portName: nextSwitchPortName(ports), networkId: autoNetId || '', assetId: '', slotNumber: null });
     onDirty?.();
     doRerender();
     const inputs = container.querySelectorAll('.sp-port') as NodeListOf<HTMLInputElement>;
@@ -813,7 +877,7 @@ export function _renderNetworkPortsTable(
         <span class="np-port-label">Port ${port.portNumber || i + 1}</span>
         <button type="button" class="wiring-rm-btn np-port-rm" data-idx="${i}" aria-label="Remove port">${ICON_RM}</button>
       </div>
-      <select class="f-select np-network" data-idx="${i}">
+      <select class="f-select np-network" data-idx="${i}" aria-label="Port ${port.portNumber || i + 1} network">
         <option value="">— Select Network —</option>
         ${makeNetOpts(port.networkId)}
       </select>
@@ -837,13 +901,7 @@ export function _renderNetworkPortsTable(
   });
 
   // Address field input — write the keyed value directly into the port object (no re-render needed)
-  container.querySelectorAll('.sn-addr').forEach(el0 => {
-    const el = el0 as HTMLInputElement | HTMLSelectElement;
-    el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => {
-      (ports[Number(el.dataset.idx)] as Record<string, any>)[el.dataset.key as string] = el.value;
-      onDirty?.();
-    });
-  });
+  wireAddrFields(container, (idx, key, value) => { (ports[idx] as Record<string, any>)[key] = value; }, onDirty);
 
   // Remove port — splice entry, notify dirty, re-render
   container.querySelectorAll('.np-port-rm').forEach(btn0 => {
@@ -858,8 +916,7 @@ export function _renderNetworkPortsTable(
 
   // Add port — assign next stable ordinal (never re-sequences existing port numbers), re-render
   container.querySelector('.np-add')?.addEventListener('click', () => {
-    const nextNum = ports.length > 0 ? Math.max(...ports.map(p => p.portNumber || 0)) + 1 : 1;
-    ports.push({ portNumber: nextNum, networkId: '' });
+    ports.push({ portNumber: nextPortNumber(ports), networkId: '' });
     onDirty?.();
     doRerender();
   });

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-import { debounce, formatRelativeTime } from './utils.js';
+import { debounce, formatRelativeTime, isMalformedAddress, nextSwitchPortName, withoutIpAddresses } from './utils.js';
 
 /* ============================================================
    debounce() — new reusable primitive backing the detail-panel
@@ -113,5 +113,53 @@ describe('formatRelativeTime', () => {
 
   it('returns an empty string for an unparseable timestamp', () => {
     expect(formatRelativeTime('not-a-date')).toBe('');
+  });
+});
+
+/* ============================================================
+   IP address helpers (NET-09 in NETWORK_TEST_FINDINGS.md).
+   Test addresses are RFC 5737 documentation ranges.
+   ============================================================ */
+describe('isMalformedAddress', () => {
+  it('accepts dotted-quad IPv4 addresses, with stray spaces, and empty values', () => {
+    expect(isMalformedAddress('ipAddress', '192.0.2.10')).toBe(false);
+    expect(isMalformedAddress('ipAddress', ' 192.0.2.10 ')).toBe(false);
+    expect(isMalformedAddress('subnetMask', '255.255.255.0')).toBe(false);
+    expect(isMalformedAddress('gateway', '')).toBe(false);
+  });
+
+  it('flags short, out-of-range or non-numeric addresses', () => {
+    expect(isMalformedAddress('ipAddress', '999.1.1')).toBe(true);
+    expect(isMalformedAddress('ipAddress', '192.0.2.256')).toBe(true);
+    expect(isMalformedAddress('gateway', '192.0.2.x')).toBe(true);
+  });
+
+  it('ignores node addresses, which aren\'t IPs', () => {
+    expect(isMalformedAddress('nodeAddress', '5')).toBe(false);
+  });
+});
+
+describe('withoutIpAddresses', () => {
+  it('clears IPs on ports, VLANs and PLC card ports, keeping everything else', () => {
+    const out = withoutIpAddresses({
+      id: 'a', name: 'Test Device',
+      networkPorts:   [{ portNumber: 1, networkId: 'n1', ipAddress: '192.0.2.10', subnetMask: '255.255.255.0' }],
+      switchNetworks: [{ networkId: 'n1', ipAddress: '192.0.2.1' }],
+      slots: [{ slotNumber: 0, networkPorts: [{ portNumber: 1, networkId: 'n1', ipAddress: '192.0.2.20' }] }, { slotNumber: 1 }],
+    });
+    expect(out.networkPorts).toEqual([{ portNumber: 1, networkId: 'n1', subnetMask: '255.255.255.0' }]);
+    expect(out.switchNetworks).toEqual([{ networkId: 'n1' }]);
+    expect(out.slots).toEqual([{ slotNumber: 0, networkPorts: [{ portNumber: 1, networkId: 'n1' }] }, { slotNumber: 1 }]);
+  });
+});
+
+describe('nextSwitchPortName (NET-15)', () => {
+  it('numbers after the highest "Port <n>", not after the row count', () => {
+    expect(nextSwitchPortName([{ portName: 'Port 2' }])).toBe('Port 3');
+    expect(nextSwitchPortName([])).toBe('Port 1');
+  });
+
+  it('never repeats a name when ports are custom-named', () => {
+    expect(nextSwitchPortName([{ portName: 'WAN' }, { portName: 'LAN' }])).toBe('Port 3');
   });
 });

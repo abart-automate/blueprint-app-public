@@ -1918,6 +1918,21 @@ body {
 .child-card-list .card {
   box-shadow: none;
   border: 1px solid var(--border);
+  container-type: inline-size;
+}
+/* A narrow child card (e.g. the network page's device list in the detail pane on
+   a small landscape phone) cut names and classes to a few letters (NET-17). There
+   the thumbnail shrinks and the name (with its inline class) may take two lines. */
+@container (max-width: 340px) {
+  .card-row { gap: 10px; }
+  .card-thumb, .card-thumb-ph { width: 40px; height: 40px; }
+  .card-name {
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+  }
 }
 
 /* Generic card — child counts */
@@ -2094,6 +2109,9 @@ body {
   gap: 8px;
 }
 .sn-network-row-top .f-select { flex: 1; }
+/* Push a network port's remove button to the right edge, as in the VLAN and
+   switch-port rows (where the select / name input fills the row). */
+.np-port-label { flex: 1; }
 .sp-port-row {
   display: flex;
   flex-direction: column;
@@ -2124,6 +2142,10 @@ body {
   justify-content: center;
 }
 .wiring-rm-btn:active { opacity: 0.7; }
+/* Captioned address field (IP / subnet / gateway / node) in the VLAN and
+   network-port tables: the caption says which value is which (NET-11). */
+.sn-addr-field { display: flex; flex-direction: column; gap: 2px; }
+.sn-addr-cap { font-size: 12px; color: var(--muted); }
 .wiring-add-btn {
   display: flex;
   align-items: center;
@@ -2266,6 +2288,19 @@ body {
   .rack-slot-actions { gap: 6px; }
 }
 
+/* 44px touch targets (Apple's minimum) for small controls on touch screens
+   (NET-11). Where a bigger box would push the layout around, padding grows the
+   hit area and an equal negative margin keeps the visible layout unchanged. */
+@media (pointer: coarse) {
+  .wiring-rm-btn { width: 44px; height: 44px; }
+  .wiring-add-btn { height: 44px; }
+  .det-back-btn, .det-edit-btn { width: 44px; height: 44px; }
+  .txt-btn { min-height: 44px; }
+  .qa-type-chip { min-height: 44px; }
+  .card-delete-btn { padding: 12px; margin: -10px; }
+  .det-section-toggle { padding: 14px 0; margin: -14px 0; }
+}
+
 /* Drag grip — shown at the left edge of each slot row header.
    touch-action: none keeps a touch drag on the grip from scrolling the page
    instead (which cancelled the drag mid-gesture). */
@@ -2284,6 +2319,16 @@ body {
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
+}
+
+/* In a narrow card (e.g. the detail pane on a landscape phone) the action group
+   filled most of the header, so a tap meant to open the card moved it instead
+   (NET-16). There the buttons wrap onto a line of their own, right-aligned,
+   leaving the "Slot N" line free to tap. */
+.rack-slot-row { container-type: inline-size; }
+@container (max-width: 420px) {
+  .rack-slot-hdr { flex-wrap: wrap; }
+  .rack-slot-actions { flex-basis: 100%; justify-content: flex-end; }
 }
 
 /* Visual state while a slot row is being dragged */

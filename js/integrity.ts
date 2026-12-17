@@ -165,6 +165,30 @@ function canonical(v: unknown): string {
  *   when both edited the same row differently: this tab's version wins and
  *   `conflict` is true so the caller can tell the user.
  */
+/** The number for a new network port: one past the highest in use (1 for none). */
+export function nextPortNumber(ports: ReadonlyArray<{ portNumber?: number | string }> | undefined | null): number {
+  return (ports || []).reduce((max, p) => Math.max(max, Number(p.portNumber) || 0), 0) + 1;
+}
+
+/**
+ * Gives every network port after the first one holding a number a new number
+ * past the highest, so no two ports share one. Two tabs that each add a port
+ * both number it max+1, and mergeTableRows keeps both rows (NET-10). Returns
+ * the same array when nothing collides.
+ */
+export function renumberDuplicatePorts<R extends { portNumber?: number | string }>(ports: R[]): R[] {
+  const seen = new Set<number>();
+  if (!ports.some(p => { const n = Number(p.portNumber); const dup = seen.has(n); seen.add(n); return dup; })) return ports;
+  seen.clear();
+  const out: R[] = [];
+  for (const p of ports) {
+    const n = Number(p.portNumber);
+    out.push(seen.has(n) ? { ...p, portNumber: nextPortNumber([...ports, ...out]) } : p);
+    seen.add(Number(out[out.length - 1].portNumber));
+  }
+  return out;
+}
+
 export function mergeTableRows<R>(
   stored: readonly R[] | undefined,
   baseline: readonly R[] | undefined,

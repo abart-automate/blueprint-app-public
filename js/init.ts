@@ -10,6 +10,7 @@ import { hideExportProgress, showExportProgress, updateProgress } from './export
 import { initMediaThumbHydration } from './media.js';
 import { flushOrBlockPendingAutosave } from './renderers/detail.js';
 import { collectOrphanMediaIfDue, migrateInlineMedia } from './media-migration.js';
+import { migrateLegacyNetworkLinks } from './network-migration.js';
 /* ============================================================
    INIT & PWA LIFECYCLE
    Depends on: db.js, state.js, utils.js, entity-config.js,
@@ -54,6 +55,12 @@ export async function init(): Promise<void> {
        media rows in the background. */
     await runMediaStorageUpgrade();
     initMediaThumbHydration(document.body);
+
+    /* Move pre-Network-Ports single network links into networkPorts[] before
+       anything renders, so no editor ever sees (and drops) the old shape. A
+       failure only leaves records in the old shape: the detail panel upgrades
+       each one as it opens, so it must not block startup. */
+    await migrateLegacyNetworkLinks().catch(err => console.error('Network link upgrade failed:', err));
 
     /* Restore the persisted autosave undo history (js/app.js's editHistory —
        see B4 of the autosave plan) so the Recent Changes badge/panel are

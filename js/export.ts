@@ -260,20 +260,35 @@ export function buildAssetClassSheet(assets: DbRecord[], assetClass: string, ref
   return buildWorksheet(assets, 'assets', refs, { excludeKeys });
 }
 
+/**
+ * The per-connection address columns, as [header, key]. One list for every
+ * sheet that carries a network connection's address (switch VLANs, HMI / Field
+ * Device ports) and for their importers, so a column can't be written by one
+ * side and missed by the other (NET-07: VLAN addresses were never exported).
+ */
+export const ADDRESS_COLUMNS = [
+  ['IP Address', 'ipAddress'], ['Subnet Mask', 'subnetMask'], ['Gateway', 'gateway'], ['Node Address', 'nodeAddress'],
+] as const;
+
+/** The address cells of one connection (VLAN or port), in ADDRESS_COLUMNS order. */
+const addressCells = (conn: Record<string, any>) => ADDRESS_COLUMNS.map(([, key]) => conn[key] || '');
+
 export function buildSwitchNetworksSheet(switchAssets: DbRecord[], refs: RefsMaps): any {
-  const headers = ['Asset ID', 'Asset Name', 'Network ID', 'Network Name'];
+  const headers = ['Asset ID', 'Asset Name', 'Network ID', 'Network Name', ...ADDRESS_COLUMNS.map(([h]) => h)];
   const rows = [];
   for (const asset of switchAssets) {
     for (const sn of (asset.switchNetworks || [])) {
       const network = refs.networks?.get(sn.networkId);
-      rows.push([asset.id, asset.name || '', sn.networkId || '', network?.name || '']);
+      rows.push([asset.id, asset.name || '', sn.networkId || '', network?.name || '', ...addressCells(sn)]);
     }
   }
   return buildSubDataSheet(headers, rows);
 }
 
 export function buildSwitchPortsSheet(switchAssets: DbRecord[], refs: RefsMaps): any {
-  const headers = ['Asset ID', 'Asset Name', 'Port Name', 'Network ID', 'Network Name', 'Connected Asset ID', 'Connected Asset Name'];
+  // 'Connected Slot' says which card of a connected PLC the port is wired to
+  // (switchPorts[].slotNumber); without it the port came back wired to the rack (NET-07).
+  const headers = ['Asset ID', 'Asset Name', 'Port Name', 'Network ID', 'Network Name', 'Connected Asset ID', 'Connected Asset Name', 'Connected Slot'];
   const rows = [];
   for (const asset of switchAssets) {
     for (const port of (asset.switchPorts || [])) {
@@ -284,6 +299,7 @@ export function buildSwitchPortsSheet(switchAssets: DbRecord[], refs: RefsMaps):
         port.portName || '',
         port.networkId || '', network?.name || '',
         port.assetId || '', connected?.name || '',
+        port.slotNumber ?? '',
       ]);
     }
   }
@@ -301,7 +317,7 @@ export function buildSwitchPortsSheet(switchAssets: DbRecord[], refs: RefsMaps):
  * column.
  */
 export function buildAssetNetworkPortsSheet(assets: DbRecord[], refs: RefsMaps): any {
-  const headers = ['Asset ID', 'Asset Name', 'Port #', 'Network ID', 'Network Name', 'Protocol', 'IP Address', 'Subnet Mask', 'Gateway', 'Node Address'];
+  const headers = ['Asset ID', 'Asset Name', 'Port #', 'Network ID', 'Network Name', 'Protocol', ...ADDRESS_COLUMNS.map(([h]) => h)];
   const rows = [];
   for (const asset of assets) {
     for (const port of (asset.networkPorts || [])) {
@@ -309,7 +325,7 @@ export function buildAssetNetworkPortsSheet(assets: DbRecord[], refs: RefsMaps):
       rows.push([
         asset.id, asset.name || '',
         port.portNumber || '', port.networkId || '', network?.name || '', network?.networkType || '',
-        port.ipAddress || '', port.subnetMask || '', port.gateway || '', port.nodeAddress || '',
+        ...addressCells(port),
       ]);
     }
   }
@@ -646,9 +662,24 @@ export function resolveExportValue(store: EntityType, key: string, value: any, i
   return serializeExportValue(value);
 }
 
+/**
+ * A column's header. Falls back to the key's definition in any of the store's
+ * conditional field sets when `item` doesn't have it: buildWorksheet labels each
+ * column from the first record, so a column that only another type has (e.g. a
+ * DeviceNet Power Supply when an Ethernet network is first) got a prettified key
+ * the importer doesn't know, and its values were dropped on import (NET-07).
+ */
 export function getFieldLabel(store: EntityType, key: string, item: DbRecord | null): string {
-  const fieldDef = findFieldDef(store, key, item);
+  const fieldDef = findFieldDef(store, key, item) || allFieldDefs(store).find(f => f.key === key);
   return fieldDef?.label || prettifyKey(key);
+}
+
+/** Every field definition of a store, across all its type/class/subclass/card/network-type sets. */
+export function allFieldDefs(store: EntityType): FieldDef[] {
+  const cfg = ENTITY[store];
+  if (!cfg) return [];
+  const conditional = [cfg.protocolFields, cfg.classFields, cfg.subclassFields, cfg.cardTypeFields, cfg.networkTypeFields];
+  return [...(cfg.fields || []), ...conditional.flatMap(sets => Object.values(sets || {}).flat())];
 }
 
 // Delegates to getEffectiveFields() (utils.js) — the same "all field defs that

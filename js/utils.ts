@@ -4,6 +4,7 @@ import type { EntityType, EnumFieldDef, FieldDef, ItemTableDef } from './entity-
 import { ENTITY } from './entity-config.js';
 import { state } from './state.js';
 import { isUsableMediaEntry } from './media.js';
+import { nextPortNumber } from './integrity.js';
 /* ============================================================
    UTILITIES
    Pure helper functions with no side effects beyond what they
@@ -127,6 +128,22 @@ export function getEffectiveFields(type: EntityType, item: Record<string, any> |
   return [...base, ...proto, ...classF, ...subclassF, ...cardTypeF, ...networkTypeF];
 }
 
+/**
+ * Deletes, in place, values of protocol fields that belong to a network type
+ * other than the record's current one (e.g. an Ethernet ipRange/gateway/vlanId
+ * left on a network changed to ControlNet). Without this they stayed stored and
+ * exported but were never shown again (NET-08). Keys the current type also
+ * uses are kept. Shared by the sheet form's save and detail autosave.
+ */
+export function dropOtherTypeFields(type: EntityType, item: Record<string, any>): void {
+  const byType = ENTITY[type].protocolFields;
+  if (!byType) return;
+  const keep = new Set(getEffectiveFields(type, item).map(f => f.key));
+  for (const fields of Object.values(byType)) {
+    for (const f of fields) if (!keep.has(f.key)) delete item[f.key];
+  }
+}
+
 export function itemTables(type: EntityType, item: Record<string, any> | undefined | null): ItemTableDef[] {
   const cfg = ENTITY[type];
   return [
@@ -194,6 +211,58 @@ export function buildLegacyNetworkPortRow(item: Record<string, any>): { portNumb
     if (item[key]) row[key] = item[key];
   }
   return row;
+}
+
+// nextPortNumber lives in integrity.ts (dependency-free, so the merge there can use it too).
+export { nextPortNumber };
+
+/**
+ * A copy of the asset with one more network port, on `networkId`. How a device
+ * is connected to a network from the network's side ("+ Add Assets" on a
+ * network page), instead of the legacy scalar networkId (NET-04).
+ */
+export function withAddedNetworkPort<T extends Record<string, any>>(asset: T, networkId: string): T {
+  const ports = asset.networkPorts || [];
+  return { ...asset, networkPorts: [...ports, { portNumber: nextPortNumber(ports), networkId }] };
+}
+
+/** Address keys whose value is a dotted-quad IPv4 address (node addresses aren't). */
+export const IPV4_KEYS = new Set(['ipAddress', 'subnetMask', 'gateway']);
+
+/** True for a dotted-quad IPv4 address with every part 0-255, e.g. "192.0.2.10". */
+export function isValidIpv4(value: string): boolean {
+  const parts = value.trim().split('.');
+  return parts.length === 4 && parts.every(p => /^\d{1,3}$/.test(p) && Number(p) <= 255);
+}
+
+/** True when an address field holds something that isn't a valid IPv4 address (empty is fine). */
+export function isMalformedAddress(key: string, value: unknown): boolean {
+  return IPV4_KEYS.has(key) && typeof value === 'string' && value.trim() !== '' && !isValidIpv4(value);
+}
+
+/**
+ * A copy of an asset with the IP address removed from every network port,
+ * switch VLAN and PLC card port. Duplicating a device must not give the copy
+ * its original's addresses, which no two devices may share (NET-09).
+ * Subnet, gateway and node fields are kept: they describe the network.
+ */
+export function withoutIpAddresses<T extends Record<string, any>>(asset: T): T {
+  const strip = (rows: any[] | undefined) => rows?.map(({ ipAddress: _ip, ...rest }) => rest);
+  const out: Record<string, any> = { ...asset };
+  if (out.networkPorts)   out.networkPorts   = strip(out.networkPorts);
+  if (out.switchNetworks) out.switchNetworks = strip(out.switchNetworks);
+  if (out.slots)          out.slots          = out.slots.map((s: any) => (s.networkPorts ? { ...s, networkPorts: strip(s.networkPorts) } : s));
+  return out as T;
+}
+
+/**
+ * The name for a new switch port: "Port <n>" one past the highest "Port <n>"
+ * already used. Counting the rows instead repeated a name after a delete
+ * (delete Port 1 of 2, add → a second "Port 2") (NET-15).
+ */
+export function nextSwitchPortName(ports: ReadonlyArray<{ portName?: string }>): string {
+  const used = ports.map(p => /^Port (\d+)$/.exec(p.portName?.trim() ?? '')?.[1]).filter(Boolean).map(Number);
+  return `Port ${Math.max(ports.length, ...used) + 1}`;
 }
 
 export function getIpPrefix(ipRange: string | undefined | null): string {

@@ -1,9 +1,9 @@
 import type { DbRecord } from './db.js';
-import type { EntityConfig, EntityType, FormType, RefFieldDef } from './entity-config.js';
+import type { AssetChildLookup, EntityConfig, EntityType, FormType, RefFieldDef } from './entity-config.js';
 import type { ChecklistItem, ChecklistSubItem, LayoutMode } from './utils.js';
 
 import { getById, getSetting, setSetting, upsert } from './db.js';
-import { CARD_TYPE_NET_TYPES, ENTITY, FORM_TYPE, ICON_CHECK, ICON_CHEVRON, ICON_CIRCLE, ICON_NOTE, ICON_PLUS, ICON_RM, ICON_TRASH } from './entity-config.js';
+import { ASSET_CLASS_NETWORK_PORTS, CARD_TYPE_NET_TYPES, ENTITY, FORM_TYPE, assetUsesNetwork, linksViaNetworkPort, ICON_CHECK, ICON_CHEVRON, ICON_CIRCLE, ICON_NOTE, ICON_PLUS, ICON_RM, ICON_TRASH } from './entity-config.js';
 import { $, el, loadCache, refreshAll, showToast, state } from './state.js';
 import { buildLegacyNetworkPortRow, calcAreaCompleteness, calcChecklistAutoItems, calcCompleteness, calcPanelDevicesCompleteness, completenessColor, entityIcon, esc, formatNetworkPortLabels, formatRelativeTime, getEntityNetworkPorts, getLayoutMode, resolveRefName, sortByName } from './utils.js';
 import { getFirstMedia, isMediaRef, loadMedia, markFormMediaStart, revokeAllMediaUrls, revokeBlobUrlsInContainer, revokeFormMediaUrls, toMediaRefs } from './media.js';
@@ -326,6 +326,13 @@ export async function openSheet(type: EntityType, id: string | null = null, pres
   state.formAssetNetworkPorts = existing?.networkPorts?.length
     ? existing.networkPorts.map((r: any) => ({...r}))
     : (existing?.networkId ? [buildLegacyNetworkPortRow(existing)] : []);
+  // A device created from a network page starts with a port on that network
+  // instead of the legacy scalar networkId, which the form would save hidden
+  // (NET-04). The preset's field is dropped so saveEntityForm doesn't add it back.
+  if (!existing && preset && linksViaNetworkPort(type, preset.field)) {
+    state.formAssetNetworkPorts = [{ portNumber: 1, networkId: preset.value }];
+    state.formPreset = { ...preset, field: undefined, value: undefined };
+  }
   state.formIoPoints       = existing?.ioPoints       ? existing.ioPoints.map((r: any) => ({...r}))       : [];
   const isCopy   = !id && !!preset?.copyFrom;
   const subLabel = isCopy
@@ -350,7 +357,14 @@ export function closeSheet(): void {
   el.backdrop.classList.remove('open');
   el.formSave.textContent = 'Save';
   el.formSave.disabled    = false;
-  setTimeout(() => { el.sheet.style.display = 'none'; el.formBody.innerHTML = ''; }, 300);
+  // Hide once the slide-out animation ends, unless a form opened meanwhile
+  // (every open path sets state.formType first, e.g. the picker's "Create New"
+  // closing the picker and opening the form) — hiding then blanked the new form.
+  setTimeout(() => {
+    if (state.formType) return;
+    el.sheet.style.display = 'none';
+    el.formBody.innerHTML = '';
+  }, 300);
   // Only revoke blob URLs created during this form session; detail-panel URLs must stay
   // valid because the detail panel may still be visible with thumbnails referencing them.
   revokeFormMediaUrls();
@@ -418,7 +432,12 @@ export async function openSlotDetail(rackId: string, slotNumber: number): Promis
 export async function openAssignOrCreate(childType: EntityType, parentField: string, parentId: string): Promise<void> {
   await refreshAll();
   const cfg        = ENTITY[childType];
-  const unassigned = (state.cache[childType] || []).filter(i => Object.hasOwn(i, parentField) && !i[parentField]);
+  // From a network page, offer the devices that have network ports and aren't
+  // on this network yet: assigning one adds a port (savePickerForm). Otherwise
+  // offer records whose parent field is present but empty.
+  const unassigned = linksViaNetworkPort(childType, parentField)
+    ? (state.cache.assets || []).filter(a => ASSET_CLASS_NETWORK_PORTS.has(a.assetClass) && !assetUsesNetwork(a as AssetChildLookup, parentId))
+    : (state.cache[childType] || []).filter(i => Object.hasOwn(i, parentField) && !i[parentField]);
 
   if (!unassigned.length) {
     openSheet(childType, null, { field: parentField, value: parentId });

@@ -6,7 +6,7 @@ import { ASSIGN_STORE_MAP, ENTITY } from './entity-config.js';
 import { confirm, refreshAll, showToast } from './state.js';
 import { errorMessage, renumberSlots } from './utils.js';
 import { renderPage } from './app.js';
-import { REF_FIELD_MAP, prettifyKey } from './export.js';
+import { ADDRESS_COLUMNS, REF_FIELD_MAP, prettifyKey } from './export.js';
 // XLSX Import Module for Blueprint App
 // Merges data from an exported Excel file back into the database.
 // Records not present in the file are left untouched (merge, not replace).
@@ -221,6 +221,13 @@ export async function importSubdataSheets(wb: any, nameToId: NameToIdMaps, idExi
   await importAssetWiringSheet(wb, 'Field Device Wiring',  'fieldDeviceWiring', nameToId, idExists);
 }
 
+/** The non-empty address cells of a VLAN or port row, keyed as stored (see ADDRESS_COLUMNS). */
+function readAddressColumns(row: Record<string, any>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [header, key] of ADDRESS_COLUMNS) if (str(row[header])) out[key] = str(row[header]);
+  return out;
+}
+
 export async function importSwitchNetworksSheet(wb: any, nameToId: NameToIdMaps, idExists: IdExistsSets): Promise<void> {
   const ws = wb.Sheets['Switch Networks'];
   if (!ws) return;
@@ -234,6 +241,7 @@ export async function importSwitchNetworksSheet(wb: any, nameToId: NameToIdMaps,
     asset.switchNetworks = assetRows
       .map(row => ({
         networkId: resolveRefId(str(row['Network ID']), str(row['Network Name']), 'networks', nameToId, idExists) || '',
+        ...readAddressColumns(row),
       }))
       .filter(sn => sn.networkId);
     await upsert('assets', asset);
@@ -254,6 +262,8 @@ export async function importSwitchPortsSheet(wb: any, nameToId: NameToIdMaps, id
       portName:  str(row['Port Name']),
       networkId: resolveRefId(str(row['Network ID']), str(row['Network Name']), 'networks', nameToId, idExists) || '',
       assetId:   resolveRefId(str(row['Connected Asset ID']), str(row['Connected Asset Name']), 'assets', nameToId, idExists) || '',
+      // Which card of a connected PLC; absent in files exported before the column existed.
+      slotNumber: str(row['Connected Slot']) !== '' ? Number(row['Connected Slot']) : null,
     }));
     await upsert('assets', asset);
   }
@@ -275,15 +285,11 @@ export async function importAssetNetworkPortsSheet(wb: any, sheetName: string, n
     const asset = await getById('assets', assetId);
     if (!asset) continue;
     asset.networkPorts = assetRows.map(row => {
-      const port: { portNumber?: number, networkId: string, ipAddress?: string, subnetMask?: string, gateway?: string, nodeAddress?: string } = {
+      return {
         portNumber: row['Port #'] !== '' ? Number(row['Port #']) : undefined,
         networkId:  resolveRefId(str(row['Network ID']), str(row['Network Name']), 'networks', nameToId, idExists) || '',
+        ...readAddressColumns(row),
       };
-      if (str(row['IP Address']))  port.ipAddress  = str(row['IP Address']);
-      if (str(row['Subnet Mask'])) port.subnetMask = str(row['Subnet Mask']);
-      if (str(row['Gateway']))     port.gateway    = str(row['Gateway']);
-      if (str(row['Node Address'])) port.nodeAddress = str(row['Node Address']);
-      return port;
     });
     await upsert('assets', asset);
   }
