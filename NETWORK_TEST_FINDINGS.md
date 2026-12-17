@@ -17,11 +17,11 @@ Every finding below is reproduced by a test. Fixed findings keep their test as a
 | NET-02 | Quick Add can't create a Serial network | Programming, UI | Blocks the user | Fixed |
 | NET-03 | Changing a network's type on its page doesn't show the new type's fields | Programming, UI | Blocks the user | Fixed |
 | NET-04 | "+ Add Assets" on a network page creates a hidden old-style link | Programming, ease of use | Annoyance | Fixed |
-| NET-06 | Switch VLAN changes leave ports and devices on the wrong network | Programming | Annoyance | Open |
+| NET-06 | Switch VLAN changes leave ports and devices on the wrong network | Programming | Annoyance | Fixed |
 | NET-08 | Changing a network's type keeps the old type's settings | Programming | Annoyance | Partly fixed |
-| NET-09 | Weak IP address checks | Programming | Annoyance | Open |
-| NET-10 | Two tabs adding a port produce duplicate port numbers | Programming | Annoyance | Open |
-| NET-15 | Switch ports: duplicate names, same device on several ports | Programming, ease of use | Annoyance | Open |
+| NET-09 | Weak IP address checks | Programming | Annoyance | Fixed |
+| NET-10 | Two tabs adding a port produce duplicate port numbers | Programming | Annoyance | Fixed |
+| NET-15 | Switch ports: duplicate names, same device on several ports | Programming, ease of use | Annoyance | Fixed |
 | NET-11 | Unlabelled controls and small touch targets in the network tables | UI, accessibility | Annoyance | Open |
 | NET-13 | The IP-range prefix looks like a typed value but isn't saved | UI, ease of use | Annoyance | Open |
 | NET-16 | On landscape phones, tapping a PLC card's header hits its reorder buttons | UI | Annoyance | Open |
@@ -104,6 +104,8 @@ The detail panel doesn't re-render when Network Type changes, so the new type's 
 **Fix:** for networks, preset a `networkPorts` row instead of the scalar, and let the picker offer devices with ports.
 
 ### NET-06: Switch VLAN changes leave ports and devices on the wrong network
+**Fixed:** changing a VLAN's network moves the ports on it (all ports on an Unmanaged switch) and unwires any device not on the new network (`moveSwitchPort` in [js/renderers/tables.ts](js/renderers/tables.ts), shared with the per-port picker). A subtype change that exceeds the VLAN limit is refused until VLANs are removed (`validateSwitchVlanLimit`, limits in `SWITCH_VLAN_LIMITS`).
+
 - **Managed or Router switch:** changing a VLAN row's network leaves every port on the old network, which is no longer a VLAN, and its select shows blank.
 - **Unmanaged switch:** the cascade moves the ports but keeps their devices, even when a device isn't on the new network.
 - **Changing the subtype:** switching Router → Unmanaged keeps 2 VLANs. The limit only hides the Add button.
@@ -119,6 +121,8 @@ An Ethernet network changed to ControlNet still stores `ipRange`, `gateway` and 
 **Fix:** drop fields that don't belong to the new type. Warn when ports have addresses the new type doesn't use.
 
 ### NET-09: Weak IP address checks
+**Fixed:** addresses are trimmed when typed and when compared, the same IP on two ports of one device is refused, a malformed IPv4 value is flagged red when you leave the field (a warning, it still saves), and duplicating a device clears its IPs (`isMalformedAddress`, `withoutIpAddresses` in [js/utils.ts](js/utils.ts)).
+
 - `"192.0.2.20 "` (trailing space) passes the duplicate check, because table inputs aren't trimmed.
 - The same IP on two ports of one device is accepted.
 - `999.1.1` is accepted: there is no format check.
@@ -128,11 +132,15 @@ An Ethernet network changed to ControlNet still stores `ipRange`, `gateway` and 
 **Fix:** trim table inputs, include the device's own other ports in `validateUniqueIp`, validate dotted-quad format (warn rather than block), and clear IPs on duplicate.
 
 ### NET-10: Two tabs adding a port produce duplicate port numbers
+**Fixed:** after the merge, a port whose number is already taken gets the next free one (`renumberDuplicatePorts` in [js/integrity.ts](js/integrity.ts)).
+
 Each tab numbers its new port max+1, and the merge keeps both rows, giving two "Port 2"s.
 **Test:** [e2e/network.spec.ts:368](e2e/network.spec.ts#L368)
 **Fix:** renumber colliding new rows after the merge.
 
 ### NET-15: Switch ports: duplicate names, same device on several ports
+**Fixed:** new ports are named after the highest "Port <n>" (`nextSwitchPortName`). A device already wired to another port of the same switch is listed but disabled, with "(on <port>)".
+
 - New ports are named `Port <count+1>`, so deleting Port 1 and adding a port gives two "Port 2"s.
 - A device already wired to one port is still offered for every other port.
 

@@ -5,9 +5,9 @@ import type { JsonExportData, JsonExportRoot } from './json-format.js';
 import type { ExportRoot, ScopeSource } from './export-scope.js';
 
 import { ENTITY_STORES, getAll, getAllKeys, getById, getSetting, remove, removeMany, replaceStores, setSetting, upsert } from './db.js';
-import { ASSET_CLASS_NETWORK_PORTS, CARD_TYPE_IO_TYPES, CARD_TYPE_NET_TYPES, CARD_TYPE_TERMINAL_TYPES, ENTITY, FORM_TYPE, LEGACY_ASSET_NETWORK_KEYS, PLC_CARD_TYPE_FIELDS, linksViaNetworkPort } from './entity-config.js';
+import { ASSET_CLASS_NETWORK_PORTS, CARD_TYPE_IO_TYPES, CARD_TYPE_NET_TYPES, CARD_TYPE_TERMINAL_TYPES, ENTITY, FORM_TYPE, LEGACY_ASSET_NETWORK_KEYS, PLC_CARD_TYPE_FIELDS, SWITCH_VLAN_LIMITS, linksViaNetworkPort } from './entity-config.js';
 import { $, confirm, confirmThreeWay, el, freshRecords, promptInput, refreshAll, showToast, state } from './state.js';
-import { assertNever, dropOtherTypeFields, errorMessage, esc, getEffectiveFields, isSwitchAsset, itemTables, renumberSlots, withAddedNetworkPort } from './utils.js';
+import { assertNever, dropOtherTypeFields, errorMessage, esc, getEffectiveFields, isSwitchAsset, itemTables, renumberSlots, withAddedNetworkPort, withoutIpAddresses } from './utils.js';
 import { classifyMediaEntry, collectEntityMedia, countInlineEntries, importInlineMedia, isMediaRef, mapEntityMediaAsync, revokeAllMediaUrls, sanitizeFilename, toMediaRef, toMediaRefs } from './media.js';
 import { collectReferencedMediaIds } from './media-migration.js';
 import { flushPendingAutosave, renderDetail, resetAutosaveSession } from './renderers/detail.js';
@@ -184,12 +184,20 @@ export async function savePlantForm(): Promise<void> {
  */
 type IpAssignment = { networkId: string, ipAddress: string };
 
-/** The IP assignments an asset or PLC card makes itself: legacy scalar, switch VLANs, network ports. */
+/**
+ * The IP assignments an asset or PLC card makes itself: legacy scalar, switch
+ * VLANs, network ports. Addresses are trimmed, so a stray space can't make a
+ * duplicate look different (NET-09).
+ */
 function ownIpAssignments(obj: Record<string, any>): IpAssignment[] {
   const out: IpAssignment[] = [];
-  if (obj.ipAddress && obj.networkId) out.push({ networkId: obj.networkId, ipAddress: obj.ipAddress });
-  for (const sn of obj.switchNetworks || []) if (sn.ipAddress && sn.networkId) out.push({ networkId: sn.networkId, ipAddress: sn.ipAddress });
-  for (const p of obj.networkPorts || []) if (p.ipAddress && p.networkId) out.push({ networkId: p.networkId, ipAddress: p.ipAddress });
+  const add = (networkId: string | undefined, ip: unknown) => {
+    const ipAddress = typeof ip === 'string' ? ip.trim() : '';
+    if (ipAddress && networkId) out.push({ networkId, ipAddress });
+  };
+  add(obj.networkId, obj.ipAddress);
+  for (const sn of obj.switchNetworks || []) add(sn.networkId, sn.ipAddress);
+  for (const p of obj.networkPorts || []) add(p.networkId, p.ipAddress);
   return out;
 }
 
@@ -213,6 +221,13 @@ function ipUsesExcept(allAssets: DbRecord[], skip: { assetId?: string, rackId?: 
 }
 
 function ipConflictMessage(mine: IpAssignment[], others: Array<IpAssignment & { owner: string }>): string | null {
+  // The same address twice on one device or card (e.g. two ports) is a conflict too.
+  const seen = new Set<string>();
+  for (const { networkId, ipAddress } of mine) {
+    const k = `${networkId}|${ipAddress}`;
+    if (seen.has(k)) return `IP ${ipAddress} is already used by another port on this device`;
+    seen.add(k);
+  }
   for (const { networkId, ipAddress } of mine) {
     const owners = new Set(others.filter(o => o.networkId === networkId && o.ipAddress === ipAddress).map(o => o.owner));
     if (owners.size) return `IP ${ipAddress} already used by: ${[...owners].join(', ')}`;
@@ -240,6 +255,37 @@ export function validateNetworkVlanUse(item: Record<string, any>, allAssets: DbR
   const users = allAssets.filter(a => a.switchNetworks?.some((sn: any) => sn.networkId === item.id)).map(a => a.name);
   if (!users.length) return null;
   return `VLANs must be Ethernet, and ${users.join(', ')} ${users.length > 1 ? 'use' : 'uses'} this network as a VLAN. Remove it there first.`;
+}
+
+/**
+ * Error string if a switch (or router) carries more VLANs than its subtype
+ * allows (SWITCH_VLAN_LIMITS), else null. The VLAN table only hides its Add
+ * button at the limit, so changing a Router to Unmanaged kept both VLANs (NET-06).
+ */
+export function validateSwitchVlanLimit(item: Record<string, any>): string | null {
+  if (item.assetClass !== 'Network Switch') return null;
+  const limit = SWITCH_VLAN_LIMITS[item.assetSubclass ?? ''];
+  const count = (item.switchNetworks || []).filter((sn: any) => sn.networkId).length;
+  if (limit == null || count <= limit) return null;
+  return `A ${item.assetSubclass} switch has at most ${limit} VLAN${limit > 1 ? 's' : ''}, and this one has ${count}. Remove ${count - limit} first.`;
+}
+
+/**
+ * The network rules a save must pass beyond names, IPs and required fields:
+ * VLAN networks stay Ethernet (NET-18) and switches keep within their VLAN
+ * limit (NET-06). Shared by the sheet form and detail autosave.
+ * @returns The error and the key of the field to point the user at, or null.
+ */
+export function validateNetworkRules(type: EntityType, item: Record<string, any>, allAssets: DbRecord[]): { message: string, fieldKey: string } | null {
+  if (type === 'networks') {
+    const message = validateNetworkVlanUse(item, allAssets);
+    return message ? { message, fieldKey: 'networkType' } : null;
+  }
+  if (type === 'assets') {
+    const message = validateSwitchVlanLimit(item);
+    return message ? { message, fieldKey: 'assetSubclass' } : null;
+  }
+  return null;
 }
 
 /**
@@ -325,10 +371,8 @@ export async function saveEntityForm(): Promise<void> {
     const ipError = validateUniqueIp(item, state.cache.assets || []);
     if (ipError) { showToast(ipError, 'error'); return; }
   }
-  if (type === 'networks') {
-    const vlanError = validateNetworkVlanUse(item, state.cache.assets || []);
-    if (vlanError) { showToast(vlanError, 'error'); _field('f-networkType')?.focus(); return; }
-  }
+  const ruleError = validateNetworkRules(type, item, state.cache.assets || []);
+  if (ruleError) { showToast(ruleError.message, 'error'); _field(`f-${ruleError.fieldKey}`)?.focus(); return; }
 
   const nameError = validateUniqueName(type, item);
   if (nameError) { showToast(nameError, 'error'); _field('f-name')?.focus(); return; }
@@ -700,8 +744,10 @@ export async function duplicateItem(type: EntityType, id: string): Promise<void>
     }
   }
 
-  // Step 3: save the duplicated panel/item (no media)
-  const saved = await upsert(type, _stripMediaAndSystemFields(original, { name: newName }));
+  // Step 3: save the duplicated panel/item (no media; an asset copy also gets no
+  // IP addresses, which must stay unique — NET-09)
+  const copy = _stripMediaAndSystemFields(original, { name: newName });
+  const saved = await upsert(type, type === 'assets' ? withoutIpAddresses(copy) : copy);
 
   // Step 4: for each selected child, prompt for a name then save
   for (const child of selectedChildren) {

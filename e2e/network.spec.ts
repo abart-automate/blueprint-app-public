@@ -183,7 +183,6 @@ test.describe('network ports', () => {
   });
 
   test('an IP already used on the network is refused, even with a stray space [NET-09]', async ({ app }) => {
-    test.fail(KNOWN, 'NET-09: inputs are not trimmed, so " 192.0.2.20" passes the duplicate check');
     await openFromList(app, 'assets', NIDS.hmi);
     await ports(app).locator('[data-key="ipAddress"]').first().fill('192.0.2.20 ');
     await expect(toast(app)).toContainText('already used', POLL);
@@ -197,7 +196,6 @@ test.describe('network ports', () => {
   });
 
   test('the same IP twice on one device is refused [NET-09]', async ({ app }) => {
-    test.fail(KNOWN, 'NET-09: the uniqueness check skips the device\'s own other ports');
     await openFromList(app, 'assets', NIDS.fieldDevice);
     await ports(app).locator('.np-add').click();
     const row = ports(app).locator('.np-port-row').nth(2);
@@ -207,15 +205,16 @@ test.describe('network ports', () => {
   });
 
   test('a malformed IP address is flagged [NET-09]', async ({ app }) => {
-    test.fail(KNOWN, 'NET-09: IP addresses are not checked for format');
     await openFromList(app, 'assets', NIDS.hmi);
     const ip = ports(app).locator('[data-key="ipAddress"]').first();
     await ip.fill('999.1.1');
+    await ip.press('Tab');   // flagged on leaving the field, not while typing
     await expect(ip).toHaveClass(/field-invalid/, { timeout: 3_000 });
+    // A warning only: the value still saves.
+    await expect.poll(async () => (await asset(app, NIDS.hmi))?.networkPorts?.[0]?.ipAddress, POLL).toBe('999.1.1');
   });
 
   test('duplicating a device does not duplicate its IP addresses [NET-09]', async ({ app }) => {
-    test.fail(KNOWN, 'NET-09: the copy keeps every port IP, so two devices share an address');
     await openFromList(app, 'assets', NIDS.hmi);
     await detail(app).locator('#det-duplicate').click();
     await app.locator('#prompt-ok').click();
@@ -297,12 +296,11 @@ test.describe('switches', () => {
     await expect(vlans(app).locator('.sn-add')).toHaveCount(0);
   });
 
-  test('changing a Router to Unmanaged leaves at most one VLAN [NET-06]', async ({ app, }) => {
-    test.fail(KNOWN, 'NET-06: the VLAN limit only hides the Add button; existing rows are kept');
+  test('a Router with 2 VLANs can\'t become Unmanaged until one is removed [NET-06]', async ({ app }) => {
     await openFromList(app, 'assets', NIDS.router);
     await field(app, 'assetSubclass').selectOption('Unmanaged');
-    await expect.poll(async () => (await asset(app, NIDS.router))?.assetSubclass, POLL).toBe('Unmanaged');
-    expect((await asset(app, NIDS.router))?.switchNetworks?.length).toBeLessThanOrEqual(1);
+    await expect(toast(app)).toContainText('at most 1 VLAN', { timeout: 5_000 });
+    expect((await asset(app, NIDS.router))?.assetSubclass).toBe('Router');
   });
 
   test('on an Unmanaged switch, changing the VLAN moves every port to it', async ({ app }) => {
@@ -312,7 +310,6 @@ test.describe('switches', () => {
   });
 
   test('on an Unmanaged switch, a VLAN change unwires devices that are not on the new network [NET-06]', async ({ app }) => {
-    test.fail(KNOWN, 'NET-06: the cascade changes the port network but keeps the device');
     await openFromList(app, 'assets', NIDS.unmanaged);
     await vlans(app).locator('.sn-network').first().selectOption(NET.eth);
     await expect.poll(async () => (await asset(app, NIDS.unmanaged))?.switchPorts?.[0]?.networkId, POLL).toBe(NET.eth);
@@ -320,7 +317,6 @@ test.describe('switches', () => {
   });
 
   test('on a Managed switch, changing a VLAN updates the ports that used it [NET-06]', async ({ app }) => {
-    test.fail(KNOWN, 'NET-06: ports keep pointing at the old network, which is no longer a VLAN');
     await openFromList(app, 'assets', NIDS.switch);
     await vlans(app).locator('.sn-network').first().selectOption(NET.ethB);
     await expect.poll(async () => (await asset(app, NIDS.switch))?.switchNetworks?.[0]?.networkId, POLL).toBe(NET.ethB);
@@ -335,17 +331,17 @@ test.describe('switches', () => {
   });
 
   test('a device already wired to one port is not offered for another [NET-15]', async ({ app }) => {
-    test.fail(KNOWN, 'NET-15: the same device can be wired to any number of ports');
     await openFromList(app, 'assets', NIDS.switch);
     await swPorts(app).locator('.sp-add').click();
     const row = swPorts(app).locator('.sp-port-row').nth(1);
     await row.locator('.sp-network').selectOption(NET.eth);
     const values = await row.locator('.sp-device option:not([disabled])').evaluateAll(os => os.map(o => (o as HTMLOptionElement).value));
     expect(values).not.toContain(`${NIDS.rack}|0`);
+    // Still listed (disabled), saying which port has it.
+    await expect(row.locator(`.sp-device option[value="${NIDS.rack}|0"]`)).toContainText('(on ');
   });
 
   test('a port added after deleting one gets a name not already in use [NET-15]', async ({ app }) => {
-    test.fail(KNOWN, 'NET-15: new ports are named "Port <count+1>", which can repeat');
     await openFromList(app, 'assets', NIDS.unmanaged);
     await swPorts(app).locator('.sp-rm').first().click();
     await swPorts(app).locator('.sp-add').click();
@@ -419,7 +415,6 @@ test.describe('network page and cards', () => {
 /* ------------------------------------------------------------------ */
 test.describe('two tabs', () => {
   test('a port added in each tab gets its own port number [NET-10]', async ({ app, context }) => {
-    test.fail(KNOWN, 'NET-10: both tabs number the new port max+1, and the merge keeps both rows');
     const other = await context.newPage();
     await other.goto('/');
     await openFromList(app, 'assets', NIDS.hmi);

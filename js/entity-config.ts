@@ -178,6 +178,11 @@ export const CARD_TYPE_TERMINAL_TYPES = new Set(['Analog', 'Digital', 'Specialty
 // another asset class.
 export const ASSET_CLASS_NETWORK_PORTS = new Set(['Field Device', 'HMI']);
 
+// Most VLANs a Network Switch subtype can carry (Managed: no limit). Read by the
+// VLAN table (hides "+ Add Network" at the limit) and by save validation
+// (validateSwitchVlanLimit), so a subtype change can't leave too many (NET-06).
+export const SWITCH_VLAN_LIMITS: Readonly<Record<string, number>> = { Router: 2, Unmanaged: 1 };
+
 // The pre-Network-Ports single-connection fields that networkPorts[] replaced.
 // One list each, shared by the startup migration (network-migration.ts) and every
 // save path that clears them, so the two can't drift apart.

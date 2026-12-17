@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { mergeMediaChanges, mergeTableRows, withSlotUids, remapSwitchPortSlots, stripDeletedRefs } from './integrity.js';
+import { mergeMediaChanges, mergeTableRows, renumberDuplicatePorts, withSlotUids, remapSwitchPortSlots, stripDeletedRefs } from './integrity.js';
 
 describe('withSlotUids', () => {
   it('keeps existing uids and mints missing ones', () => {
@@ -148,5 +148,18 @@ describe('mergeTableRows', () => {
     const stored = [row('P1'), row('P2'), row('P3')];
     const local  = [row('P1')];
     expect(mergeTableRows(stored, base, local)).toEqual({ rows: local, conflict: true });
+  });
+});
+
+describe('renumberDuplicatePorts (NET-10)', () => {
+  it('renumbers the later of two ports sharing a number, past the highest', () => {
+    const out = renumberDuplicatePorts([{ portNumber: 1 }, { portNumber: 2, networkId: 'a' }, { portNumber: 2, networkId: 'b' }]);
+    expect(out.map(p => p.portNumber)).toEqual([1, 2, 3]);
+    expect(out[2].networkId).toBe('b');
+  });
+
+  it('returns the same array when every number is unique', () => {
+    const ports = [{ portNumber: 1 }, { portNumber: 3 }];
+    expect(renumberDuplicatePorts(ports)).toBe(ports);
   });
 });

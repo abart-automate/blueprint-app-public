@@ -4,13 +4,13 @@ import type { EditHistoryEntry } from '../state.js';
 import type { MediaRef } from '../media.js';
 
 import { getById, putRaw, setSetting, upsert } from '../db.js';
-import { mergeMediaChanges, mergeTableRows, remapSwitchPortSlots, withSlotUids } from '../integrity.js';
+import { mergeMediaChanges, mergeTableRows, remapSwitchPortSlots, renumberDuplicatePorts, withSlotUids } from '../integrity.js';
 import { ASSET_CLASS_NETWORK_PORTS, ASSIGN_STORE_MAP, CARD_TYPE_IO_TYPES, CARD_TYPE_NET_TYPES, CARD_TYPE_TERMINAL_TYPES, ENTITY, LEGACY_ASSET_NETWORK_KEYS, LEGACY_SLOT_NETWORK_KEYS, FORM_TYPE, ICON_BACK, ICON_CHEVRON, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_DUPLICATE, ICON_GRIP, ICON_RM, PLC_CARD_TYPE_FIELDS } from '../entity-config.js';
 import { confirm, el, freshRecords, refreshAll, showToast, state } from '../state.js';
 import { buildDetailCompletenessHtml, buildEnumOptions, buildRefOptions, debounce, dropOtherTypeFields, esc, formatNetworkPortLabels, getEffectiveFields, getEntityNetworkPorts, isSwitchAsset, itemTables, renumberSlots, resolveFieldOptions, resolveRefName, sortByName } from '../utils.js';
 import { entityHasMedia, loadMedia, revokeBlobUrlsInContainer, toMediaRefs } from '../media.js';
 import { IO_SIGNAL_OPTS, IO_WIRING_OPTS, renderItemTableDetail, renderMediaGallery, renderMediaSlot, renderNetworkPortsTableDetail, renderPowerBusTableDetail, renderSwitchNetworksTableDetail, renderSwitchPortsTableDetail } from './tables.js';
-import { cascadePanelAreaToAssets, deleteItem, duplicateItem, validateNetworkVlanUse, validateRequiredFields, validateSlotUniqueIp, validateUniqueIp, validateUniqueName } from '../operations.js';
+import { cascadePanelAreaToAssets, deleteItem, duplicateItem, validateNetworkRules, validateRequiredFields, validateSlotUniqueIp, validateUniqueIp, validateUniqueName } from '../operations.js';
 import { downloadEntityMediaToDevice } from '../export.js';
 import { upgradeLegacyNetworkLinks } from '../network-migration.js';
 import { cardHTML, cardThumbHtml, closeDetail, openAssignOrCreate, openDetail, openSheet, openSlotDetail, openSlotForm, refreshHistoryUi } from '../app.js';
@@ -1246,12 +1246,10 @@ export function validateDetailItem(type: EntityType, item: DbRecord): DetailVali
     }
   }
 
-  if (type === 'networks') {
-    const vlanError = validateNetworkVlanUse(item, state.cache.assets || []);
-    if (vlanError) {
-      const field = getEffectiveFields(type, item).find(f => f.key === 'networkType') || null;
-      return { ok: false, kind: 'conflict', field, message: vlanError };
-    }
+  const ruleError = validateNetworkRules(type, item, state.cache.assets || []);
+  if (ruleError) {
+    const field = getEffectiveFields(type, item).find(f => f.key === ruleError.fieldKey) || null;
+    return { ok: false, kind: 'conflict', field, message: ruleError.message };
   }
 
   const nameError = validateUniqueName(type, item);
@@ -1348,7 +1346,8 @@ function mergeConcurrentTables<T extends Record<string, any>>(stored: Record<str
   const local = snapshotTables(built, Object.keys(_tableBaseline));
   for (const [key, baseline] of Object.entries(_tableBaseline)) {
     const { rows, conflict } = mergeTableRows(stored[key], baseline, built[key]);
-    merged[key] = rows;
+    // Ports both tabs added can arrive with the same number (NET-10).
+    merged[key] = key === 'networkPorts' ? renumberDuplicatePorts(rows) : rows;
     if (conflict) conflicts.push(key);
   }
   return { merged: merged as T, conflicts, local };
