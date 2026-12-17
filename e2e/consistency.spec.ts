@@ -1,6 +1,7 @@
 import type { Page } from '@playwright/test';
 import { test, expect } from './fixtures.js';
 import { readRecord, readStore, seed, type Rec } from './helpers/db.js';
+import { deleteFromList, nameInput, openFromList, POLL } from './helpers/nav.js';
 import { syntheticPlant, IDS } from './fixtures/synthetic-plant.js';
 
 /**
@@ -9,30 +10,6 @@ import { syntheticPlant, IDS } from './fixtures/synthetic-plant.js';
  * delete → every reference to the deleted record, undo → the right card).
  * The automatic integrity check (fixtures.ts) runs after each test as well.
  */
-
-const POLL = { timeout: 5_000 };
-const nameInput = (page: Page) => page.locator('#detail-panel #det-name-input');
-
-async function goTo(page: Page, navPage: string): Promise<void> {
-  await page.locator(`.nav-btn[data-page="${navPage}"]`).click();
-}
-
-async function openFromList(page: Page, navPage: string, id: string): Promise<void> {
-  await goTo(page, navPage);
-  const card = navPage === 'areas' ? page.locator(`.area-card[data-id="${id}"]`) : page.locator(`#app-main .card[data-id="${id}"]`);
-  await card.click();
-  await expect(nameInput(page)).toBeVisible();
-}
-
-async function deleteFromList(page: Page, navPage: string, id: string): Promise<void> {
-  await goTo(page, navPage);
-  const btn = navPage === 'areas'
-    ? page.locator(`.area-card-delete[data-id="${id}"]`)
-    : page.locator(`#app-main .card-delete-btn[data-id="${id}"]`);
-  await btn.click();
-  await page.locator('#confirm-yes').click();
-  await expect(page.locator('#confirm-backdrop')).not.toHaveClass(/open/);
-}
 
 const slotNames = async (page: Page) => (await readRecord(page, 'assets', IDS.rack))?.slots?.map((s: any) => s.name);
 const switchPort = async (page: Page) => (await readRecord(page, 'assets', IDS.switch))?.switchPorts?.[0];

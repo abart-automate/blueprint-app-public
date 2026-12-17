@@ -56,6 +56,7 @@ export function findInvariantViolations(db: Snapshot): string[] {
       (r.slots || []).forEach((s: any, i: number) => {
         const w = `${where} slots[${i}]`;
         if (s.slotNumber !== i) errors.push(`${w}: slotNumber ${s.slotNumber} ≠ array index ${i}`);
+        checkRef(w, 'networkId', s.networkId, 'networks'); // pre-networkPorts card shape
         (s.networkPorts || []).forEach((p: any, j: number) => checkRef(`${w} networkPorts[${j}]`, 'networkId', p.networkId, 'networks'));
         (s.powerBus || []).forEach((e: any, j: number) => {
           if (e.refId && !ids.power.has(e.refId) && !ids.safety.has(e.refId)) errors.push(`${w} powerBus[${j}]: refId → missing power/safety "${e.refId}"`);
@@ -78,6 +79,43 @@ export function findInvariantViolations(db: Snapshot): string[] {
     const seen = new Map<string, number>();
     for (const r of db[store] || []) if (r.name) seen.set(r.name, (seen.get(r.name) || 0) + 1);
     for (const [name, n] of seen) if (n > 1) errors.push(`${store}: duplicate name "${name}" ×${n}`);
+  }
+
+  // Network rules the UI enforces (js/renderers/tables.ts, js/operations.ts):
+  //  - an IP is used once per network, across assets, switch VLANs and PLC cards
+  //  - switch VLANs are Ethernet networks; Unmanaged has at most 1, Router at most 2
+  //  - a switch port's network is one of that switch's VLANs
+  const netsById = new Map((db.networks || []).map(n => [n.id, n]));
+  const ipOwners = new Map<string, string[]>();
+  const addIps = (owner: string, rows: any[] | undefined) => {
+    for (const p of rows || []) {
+      if (!p?.ipAddress || !p.networkId || !netsById.has(p.networkId)) continue;
+      const key = `${p.networkId} ${String(p.ipAddress).trim()}`;
+      ipOwners.set(key, [...(ipOwners.get(key) || []), owner]);
+    }
+  };
+  for (const a of db.assets || []) {
+    const where = label('assets', a);
+    if (a.ipAddress && a.networkId) addIps(where, [a]);
+    addIps(where, a.switchNetworks);
+    addIps(where, a.networkPorts);
+    (a.slots || []).forEach((s: any, i: number) => addIps(`${where} slots[${i}]`, s.networkPorts));
+
+    if (a.assetClass !== 'Network Switch') continue;
+    const vlans: any[] = a.switchNetworks || [];
+    vlans.forEach((v, i) => {
+      const net = netsById.get(v.networkId);
+      if (net && net.networkType !== 'Ethernet') errors.push(`${where} switchNetworks[${i}]: VLAN on non-Ethernet network "${net.name}"`);
+    });
+    const max = a.assetSubclass === 'Unmanaged' ? 1 : a.assetSubclass === 'Router' ? 2 : Infinity;
+    if (vlans.length > max) errors.push(`${where}: ${vlans.length} VLANs, ${a.assetSubclass} allows ${max}`);
+    const vlanIds = new Set(vlans.map(v => v.networkId));
+    (a.switchPorts || []).forEach((p: any, i: number) => {
+      if (p.networkId && !vlanIds.has(p.networkId)) errors.push(`${where} switchPorts[${i}]: network "${p.networkId}" is not one of this switch's VLANs`);
+    });
+  }
+  for (const [key, owners] of ipOwners) {
+    if (owners.length > 1) errors.push(`IP ${key.split(' ')[1]} on network ${key.split(' ')[0]} used ${owners.length} times: ${owners.join('; ')}`);
   }
 
   // Undo history must only point at records that still exist.
