@@ -197,15 +197,20 @@ export function buildNetworkAddrFieldsHtml(row: Record<string, any>, networkId: 
     // (wireAddrFields). It used to be the input's value, which looked saved but
     // never was, so the field came back empty (NET-13).
     const prefix = f.key === 'ipAddress' ? getIpPrefix(net?.ipRange) : '';
+    // Each address control sits in a <label> with a visible caption: a filled
+    // port otherwise showed three bare values with nothing saying which was the
+    // IP, the subnet or the gateway, and screen readers had only a placeholder (NET-11).
+    const captioned = (control: string) =>
+      `<label class="sn-addr-field"><span class="sn-addr-cap">${esc(f.label)}</span>${control}</label>`;
     if (f.type === 'enum') {
-      return `<select class="f-select sn-addr" data-idx="${idx}" data-key="${f.key}">
+      return captioned(`<select class="f-select sn-addr" data-idx="${idx}" data-key="${f.key}">
         <option value="">— ${esc(f.label)} —</option>
         ${(f.options || []).map(o => `<option value="${o}"${o === val ? ' selected' : ''}>${esc(o)}</option>`).join('')}
-      </select>`;
+      </select>`);
     }
     const bad = isMalformedAddress(f.key, row[f.key]);
     const placeholder = prefix ? `${f.label} (${prefix}…)` : f.label;
-    return `<input class="f-input sn-addr${bad ? ' field-invalid' : ''}" type="text" placeholder="${esc(placeholder)}" data-idx="${idx}" data-key="${f.key}" value="${esc(val)}"${prefix ? ` data-prefix="${esc(prefix)}"` : ''}${bad ? ` title="${MALFORMED_IP_HINT}"` : ''}>`;
+    return captioned(`<input class="f-input sn-addr${bad ? ' field-invalid' : ''}" type="text" placeholder="${esc(placeholder)}" data-idx="${idx}" data-key="${f.key}" value="${esc(val)}"${prefix ? ` data-prefix="${esc(prefix)}"` : ''}${bad ? ` title="${MALFORMED_IP_HINT}"` : ''}>`);
   }).join('');
 }
 
@@ -322,11 +327,11 @@ export function _renderSwitchNetworksTable(
   let html = rows.map((r, i) => `
     <div class="sn-network-row" data-idx="${i}">
       <div class="sn-network-row-top">
-        <select class="f-select sn-network" data-idx="${i}">
+        <select class="f-select sn-network" data-idx="${i}" aria-label="VLAN ${i + 1} network">
           <option value="">— Select Network —</option>
           ${makeNetOpts(r.networkId)}
         </select>
-        <button type="button" class="wiring-rm-btn sn-rm" data-idx="${i}">${rmIcon}</button>
+        <button type="button" class="wiring-rm-btn sn-rm" data-idx="${i}" aria-label="Remove VLAN ${i + 1}">${rmIcon}</button>
       </div>
       ${buildNetworkAddrFieldsHtml(r, r.networkId, i)}
     </div>`).join('');
@@ -516,20 +521,21 @@ export function _renderSwitchPortsTable(
     // Unmanaged ports are auto-assigned to the single VLAN; no per-row network picker is shown.
     // Managed/Router ports show a picker so the user can assign each port to a specific VLAN.
     const effectiveNetId  = isUnmanaged ? autoNetId : r.networkId;
+    const portLabel       = r.portName || `Port ${i + 1}`;   // names this row's controls for screen readers
     const networkPickerHtml = isUnmanaged
       ? ''
-      : `<select class="f-select sp-network" data-idx="${i}">
+      : `<select class="f-select sp-network" data-idx="${i}" aria-label="${esc(portLabel)} network">
           <option value="">— Network —</option>
           ${makeNetOpts(r.networkId)}
         </select>`;
     return `
     <div class="sp-port-row">
       <div class="sp-port-row-top">
-        <input class="f-input sp-port" type="text" placeholder="Port ${i + 1}" data-idx="${i}" value="${esc(r.portName || '')}">
-        <button type="button" class="wiring-rm-btn sp-rm" data-idx="${i}">${rmIcon}</button>
+        <input class="f-input sp-port" type="text" placeholder="Port ${i + 1}" data-idx="${i}" value="${esc(r.portName || '')}" aria-label="Port name">
+        <button type="button" class="wiring-rm-btn sp-rm" data-idx="${i}" aria-label="Remove ${esc(portLabel)}">${rmIcon}</button>
       </div>
       ${networkPickerHtml}
-      <select class="f-select sp-device" data-idx="${i}">
+      <select class="f-select sp-device" data-idx="${i}" aria-label="Device on ${esc(portLabel)}">
         <option value="">— No Connection —</option>
         ${makeDeviceOpts(effectiveNetId, selId, i)}
       </select>
@@ -871,7 +877,7 @@ export function _renderNetworkPortsTable(
         <span class="np-port-label">Port ${port.portNumber || i + 1}</span>
         <button type="button" class="wiring-rm-btn np-port-rm" data-idx="${i}" aria-label="Remove port">${ICON_RM}</button>
       </div>
-      <select class="f-select np-network" data-idx="${i}">
+      <select class="f-select np-network" data-idx="${i}" aria-label="Port ${port.portNumber || i + 1} network">
         <option value="">— Select Network —</option>
         ${makeNetOpts(port.networkId)}
       </select>

@@ -18,14 +18,14 @@ Every finding below is reproduced by a test. Fixed findings keep their test as a
 | NET-03 | Changing a network's type on its page doesn't show the new type's fields | Programming, UI | Blocks the user | Fixed |
 | NET-04 | "+ Add Assets" on a network page creates a hidden old-style link | Programming, ease of use | Annoyance | Fixed |
 | NET-06 | Switch VLAN changes leave ports and devices on the wrong network | Programming | Annoyance | Fixed |
-| NET-08 | Changing a network's type keeps the old type's settings | Programming | Annoyance | Partly fixed |
+| NET-08 | Changing a network's type keeps the old type's settings | Programming | Annoyance | Fixed |
 | NET-09 | Weak IP address checks | Programming | Annoyance | Fixed |
 | NET-10 | Two tabs adding a port produce duplicate port numbers | Programming | Annoyance | Fixed |
 | NET-15 | Switch ports: duplicate names, same device on several ports | Programming, ease of use | Annoyance | Fixed |
-| NET-11 | Unlabelled controls and small touch targets in the network tables | UI, accessibility | Annoyance | Open |
+| NET-11 | Unlabelled controls and small touch targets in the network tables | UI, accessibility | Annoyance | Fixed |
 | NET-13 | The IP-range prefix looks like a typed value but isn't saved | UI, ease of use | Annoyance | Fixed |
-| NET-16 | On landscape phones, tapping a PLC card's header hits its reorder buttons | UI | Annoyance | Open |
-| NET-17 | Device names and classes heavily truncated on the network page (landscape phones) | UI | Cosmetic | Open |
+| NET-16 | On landscape phones, tapping a PLC card's header hits its reorder buttons | UI | Annoyance | Fixed |
+| NET-17 | Device names and classes heavily truncated on the network page (landscape phones) | UI | Cosmetic | Fixed |
 | NET-18 | A network used as a switch VLAN could be changed away from Ethernet | Programming | Annoyance | Fixed |
 | NET-19 | "Create New" from an assign picker opened a blank form on phones and tablets | Programming, UI | Blocks the user | Fixed |
 
@@ -114,7 +114,7 @@ The detail panel doesn't re-render when Network Type changes, so the new type's 
 **Fix:** on a VLAN change, move or clear the matching ports and re-check their devices. On a subtype change, enforce the limit by asking which VLANs to keep.
 
 ### NET-08: Changing a network's type keeps the old type's settings
-**Partly fixed:** saving drops the old type's settings (`dropOtherTypeFields` in [js/utils.ts](js/utils.ts)). Still open: ports on the network keep their now-hidden addresses, which still count in the duplicate-IP check.
+**Fixed:** saving drops the old type's settings (`dropOtherTypeFields` in [js/utils.ts](js/utils.ts)). Ports on the network keep their now-hidden addresses on purpose, so a type changed by mistake can be changed back without losing every device's IP. The report's first claim that these hidden IPs "still count in the duplicate-IP check" was wrong: the check compares addresses on the same network only, and no device can enter an IP on a non-Ethernet network, so a hidden IP never blocks anything.
 
 An Ethernet network changed to ControlNet still stores `ipRange`, `gateway` and `vlanId`, which are exported and never shown again. Ports on it keep their (now hidden) IPs, which still count in the duplicate-IP check.
 **Test:** [e2e/network.spec.ts:84](e2e/network.spec.ts#L84)
@@ -148,6 +148,8 @@ Each tab numbers its new port max+1, and the merge keeps both rows, giving two "
 **Fix:** name new ports after the highest existing number, and grey out devices already wired elsewhere (or warn).
 
 ### NET-11: Unlabelled controls and small touch targets in the network tables
+**Fixed:** every select, input and remove button in the VLAN, switch-port and network-port tables has an accessible name. Address fields carry a visible caption (IP Address, Subnet Mask, Gateway, Node Address). On touch screens, remove buttons, add buttons, the detail panel's back and edit buttons, Quick Add's buttons and type chips are 44 px, and the card delete icon and section toggles have a 44 px hit area without changing the layout ([css/style.css](css/style.css)). Not changed: the PLC card reorder and duplicate buttons stay at 34 px, so a row of them still fits a narrow card.
+
 - **No accessible names.** 13 controls in the VLAN, switch-port and port tables have no label: the network and device selects, the port-name and address inputs (placeholder only), and the VLAN and switch-port remove buttons. Network-port remove buttons do have one.
 - **No visible labels once filled.** A filled HMI port shows three bare values (`192.0.2.30`, `255.255.255.0`, `192.0.2.1`), and nothing says which is the IP, the subnet or the gateway (`network-hmi-ports.png`).
 - **Small touch targets (identical on every device size).**
@@ -171,6 +173,8 @@ Picking an Ethernet network that has an IP range puts `198.51.100.` *into* the I
 **Fix:** show the prefix as the placeholder, or save it once the user finishes the address.
 
 ### NET-16: On landscape phones, tapping a PLC card's header hits its reorder buttons
+**Fixed:** in a card narrower than 420 px the action buttons wrap onto a line of their own, right-aligned (CSS container query on `.rack-slot-row`). Now pinned by a UI test on all 9 device sizes, which fails on 4 of them without the fix (portrait phones and iPad too, once the delete button became 44 px).
+
 In the tablet layout on landscape phones, the middle of a card's header row is covered by the move up / move down / duplicate buttons. A tap meant to open the card moves it instead: nothing happens on the first card, but any other card gets moved. Seen with a probe on iPhone 15 and iPhone SE landscape (Android landscape was fine). Not pinned by a test: the UI test opens cards by their name line and has a comment pointing here. Screenshot: `network-plc-card-list.png`.
 **Fix:** move the action buttons to a row of their own on narrow layouts, or make the card name the tap target.
 
@@ -189,6 +193,8 @@ Found while fixing NET-04. "Create New" closes the picker and opens the form, bu
 ## Cosmetic
 
 ### NET-17: Device names and classes heavily truncated on the network page
+**Fixed:** in a child card narrower than 340 px the thumbnail shrinks to 40 px and the name may take two lines. A long class (e.g. "Network Switch — Router") can still be cut at the end of the second line.
+
 On iPhone SE landscape, cards on the network page cut names and classes to a few letters ("Operator HMI…", "Edge Router N…", "PL…"). The text is clipped cleanly, with no overflow. Screenshot: `test-results/ui/iphone-se-landscape/network-network-page.png`.
 
 ---

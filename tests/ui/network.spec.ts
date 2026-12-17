@@ -160,8 +160,6 @@ test('network views lay out within the viewport', async ({ page }, testInfo) => 
 
   await openRecord(page, 'assets', 'x-plc');
   await view('plc-card-list', '#detail-panel .sn-det-list', '#detail-panel .rack-slot-row');
-  // Open the card by its name line: on landscape phones the middle of the header row is
-  // the reorder/duplicate buttons (NET-16), so a tap there does not open the card.
   await page.locator('#detail-panel .rack-slot-row[data-slot-num="0"] .sn-det-fields').click();
   await settle(page);
   await view('plc-card-ports', '#det-network-ports-container', '#det-network-ports-container');
@@ -181,8 +179,20 @@ test('network views lay out within the viewport', async ({ page }, testInfo) => 
   expect(problems).toEqual([]);
 });
 
+test('tapping the middle of a PLC card\'s header opens the card, not a reorder button [NET-16]', async ({ page }) => {
+  await openRecord(page, 'assets', 'x-plc');
+  // Slot 1: its "Move up" button is enabled, so a tap landing on it would move the card.
+  const hdr = page.locator('#detail-panel .rack-slot-row[data-slot-num="1"] .rack-slot-hdr');
+  await hdr.scrollIntoViewIfNeeded();
+  const box = (await hdr.boundingBox())!;
+  const hit = await page.evaluate(([x, y]) => {
+    const el = document.elementFromPoint(x, y);
+    return el?.closest('button')?.className || el?.className || '';
+  }, [box.x + box.width / 2, box.y + box.height / 2] as const);
+  expect(hit).not.toMatch(/slot-action-btn|wiring-rm-btn/);
+});
+
 test('every control in the network tables has an accessible name [NET-11]', async ({ page }) => {
-  test.fail(!process.env.SHOW_DEFECTS, 'NET-11: selects, address inputs and the VLAN/port remove buttons have no label');
   const unnamed: string[] = [];
   await openRecord(page, 'assets', 'x-rtr');
   for (const c of ['#det-switch-networks-container', '#det-switch-ports-container']) unnamed.push(...(await auditControls(page, c, c)).unnamed);
