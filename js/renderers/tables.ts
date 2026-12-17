@@ -191,9 +191,12 @@ export function buildNetworkAddrFieldsHtml(row: Record<string, any>, networkId: 
   const net    = state.refs.networks?.[networkId ?? ''];
   const fields = getNetworkAddrFields(networkId); // utils.js — resolves network type → field defs
   return fields.map(f => {
-    let val = row[f.key] || '';
-    // Pre-fill the IP address prefix from the network's configured range when the field is empty
-    if (!val && f.key === 'ipAddress') val = getIpPrefix(net?.ipRange) || '';
+    const val = row[f.key] || '';
+    // The network's IP range prefix (e.g. "198.51.100.") is a hint in the
+    // placeholder, and is typed in for the user when they focus an empty field
+    // (wireAddrFields). It used to be the input's value, which looked saved but
+    // never was, so the field came back empty (NET-13).
+    const prefix = f.key === 'ipAddress' ? getIpPrefix(net?.ipRange) : '';
     if (f.type === 'enum') {
       return `<select class="f-select sn-addr" data-idx="${idx}" data-key="${f.key}">
         <option value="">— ${esc(f.label)} —</option>
@@ -201,7 +204,8 @@ export function buildNetworkAddrFieldsHtml(row: Record<string, any>, networkId: 
       </select>`;
     }
     const bad = isMalformedAddress(f.key, row[f.key]);
-    return `<input class="f-input sn-addr${bad ? ' field-invalid' : ''}" type="text" placeholder="${esc(f.label)}" data-idx="${idx}" data-key="${f.key}" value="${esc(val)}"${bad ? ` title="${MALFORMED_IP_HINT}"` : ''}>`;
+    const placeholder = prefix ? `${f.label} (${prefix}…)` : f.label;
+    return `<input class="f-input sn-addr${bad ? ' field-invalid' : ''}" type="text" placeholder="${esc(placeholder)}" data-idx="${idx}" data-key="${f.key}" value="${esc(val)}"${prefix ? ` data-prefix="${esc(prefix)}"` : ''}${bad ? ` title="${MALFORMED_IP_HINT}"` : ''}>`;
   }).join('');
 }
 
@@ -223,12 +227,25 @@ function wireAddrFields(container: HTMLElement, write: (idx: number, key: string
       el.classList.toggle('field-invalid', on);
       if (on) el.title = MALFORMED_IP_HINT; else el.removeAttribute('title');
     };
+    const prefix = el.dataset.prefix;
     el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => {
+      // A whole address pasted after the typed-in prefix ("198.51.100." +
+      // "198.51.100.30") replaces it rather than doubling it.
+      if (prefix && el.value.startsWith(prefix) && el.value.slice(prefix.length).split('.').length === 4) {
+        el.value = el.value.slice(prefix.length);
+      }
       write(Number(el.dataset.idx), key, el.value.trim());
       if (!isMalformedAddress(key, el.value)) flag(false);
       onDirty?.();
     });
     el.addEventListener('change', () => flag(isMalformedAddress(key, el.value)));
+
+    // IP range prefix (NET-13): typed in on focus of an empty field, removed again
+    // on leaving if nothing was added, so only a real address is ever kept.
+    if (prefix && el instanceof HTMLInputElement) {
+      el.addEventListener('focus', () => { if (!el.value) el.value = prefix; });
+      el.addEventListener('blur', () => { if (el.value === prefix) el.value = ''; });
+    }
   });
 }
 

@@ -23,7 +23,7 @@ Every finding below is reproduced by a test. Fixed findings keep their test as a
 | NET-10 | Two tabs adding a port produce duplicate port numbers | Programming | Annoyance | Fixed |
 | NET-15 | Switch ports: duplicate names, same device on several ports | Programming, ease of use | Annoyance | Fixed |
 | NET-11 | Unlabelled controls and small touch targets in the network tables | UI, accessibility | Annoyance | Open |
-| NET-13 | The IP-range prefix looks like a typed value but isn't saved | UI, ease of use | Annoyance | Open |
+| NET-13 | The IP-range prefix looks like a typed value but isn't saved | UI, ease of use | Annoyance | Fixed |
 | NET-16 | On landscape phones, tapping a PLC card's header hits its reorder buttons | UI | Annoyance | Open |
 | NET-17 | Device names and classes heavily truncated on the network page (landscape phones) | UI | Cosmetic | Open |
 | NET-18 | A network used as a switch VLAN could be changed away from Ethernet | Programming | Annoyance | Fixed |
@@ -164,6 +164,8 @@ Each tab numbers its new port max+1, and the merge keeps both rows, giving two "
 **Fix:** visible labels on address inputs (or a small caption row), `aria-label`s on selects and remove buttons, and a 44 px minimum hit area on touch layouts.
 
 ### NET-13: The IP-range prefix looks like a typed value but isn't saved
+**Fixed:** the prefix is shown in the placeholder ("IP Address (198.51.100.…)"), typed in when you focus an empty field, and removed again if you leave without adding to it. Pasting a whole address after it replaces the prefix instead of doubling it.
+
 Picking an Ethernet network that has an IP range puts `198.51.100.` *into* the IP input as its value. It's never saved, so after reopening the field is empty and it looks like the entry was lost.
 **Test:** [e2e/network.spec.ts:142](e2e/network.spec.ts#L142)
 **Fix:** show the prefix as the placeholder, or save it once the user finishes the address.

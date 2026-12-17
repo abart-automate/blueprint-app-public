@@ -172,7 +172,6 @@ test.describe('network ports', () => {
   });
 
   test('the network\'s IP range is offered as a hint, not shown as a typed value [NET-13]', async ({ app }) => {
-    test.fail(KNOWN, 'NET-13: the prefix is put in the input as its value, but never saved');
     await openFromList(app, 'assets', NIDS.fieldDevice);
     await ports(app).locator('.np-add').click();
     const row = ports(app).locator('.np-port-row').nth(2);
@@ -180,6 +179,14 @@ test.describe('network ports', () => {
     const ip = row.locator('[data-key="ipAddress"]');
     await expect(ip).toHaveValue('');
     await expect(ip).toHaveAttribute('placeholder', /198\.51\.100\./);
+    // Focusing types the prefix in; leaving without adding to it removes it again.
+    await ip.focus();
+    await expect(ip).toHaveValue('198.51.100.');
+    await ip.blur();
+    await expect(ip).toHaveValue('');
+    await ip.focus();
+    await ip.pressSequentially('42');
+    await expect.poll(async () => (await asset(app, NIDS.fieldDevice))?.networkPorts?.[2]?.ipAddress, POLL).toBe('198.51.100.42');
   });
 
   test('an IP already used on the network is refused, even with a stray space [NET-09]', async ({ app }) => {
