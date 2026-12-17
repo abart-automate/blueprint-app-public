@@ -12,7 +12,7 @@ Every finding below is reproduced by a test. Fixed findings keep their test as a
 |---|---|---|---|---|
 | NET-01 | Editing an old-style HMI or Field Device deletes its network link | Programming | Data loss | Fixed |
 | NET-05 | Deleting a network can delete the devices on it | Programming, ease of use | Data loss | Fixed |
-| NET-07 | Excel export → import loses network settings and switch wiring | Programming | Data loss | Open |
+| NET-07 | Excel export → import loses network settings and switch wiring | Programming | Data loss | Fixed |
 | NET-14 | Old-style PLC cards: link invisible, lost on edit, not counted | Programming | Data loss | Fixed |
 | NET-02 | Quick Add can't create a Serial network | Programming, UI | Blocks the user | Fixed |
 | NET-03 | Changing a network's type on its page doesn't show the new type's fields | Programming, UI | Blocks the user | Fixed |
@@ -51,6 +51,8 @@ The delete flow counts "children" by the old scalar `networkId` only ([js/operat
 **Fix:** a network doesn't own devices. Skip the cascade for networks and show one dialog that lists every connected device (reuse the network page's child list), saying they will be disconnected, not deleted.
 
 ### NET-07: Excel export → import loses network settings and switch wiring
+**Fixed:** column headers fall back to each key's own field label (`getFieldLabel` / `allFieldDefs` in [js/export.ts](js/export.ts)). Switch Networks now carries the VLAN address columns and Switch Ports a Connected Slot column, both written and read through one shared `ADDRESS_COLUMNS` list.
+
 - **Network columns are labelled from the first network only** ([js/export.ts:566](js/export.ts#L566)). The other types' fields get headers the importer doesn't recognise ("Ip Range", "Vlan", "Dh Channel", "Power"), so their values are dropped on import. With an Ethernet network first, every DeviceNet network loses its power supply link.
 - **The Switch Networks sheet has no VLAN IP, subnet or gateway** ([js/export.ts:269](js/export.ts#L269)).
 - **The Switch Ports sheet has no slot number** ([js/export.ts:282](js/export.ts#L282), [js/import.ts:253](js/import.ts#L253)), so a port wired to a PLC card comes back wired to the rack as a whole.

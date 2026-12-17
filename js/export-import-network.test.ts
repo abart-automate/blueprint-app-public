@@ -4,8 +4,7 @@ import { createRequire } from 'node:module';
 /**
  * Excel export/import of network data: does what the exporter writes come
  * back in through the importer? Findings are named as in
- * NETWORK_TEST_FINDINGS.md. `it.fails` pins a confirmed defect: it asserts
- * the correct behaviour and starts "passing unexpectedly" once fixed.
+ * NETWORK_TEST_FINDINGS.md (NET-07, now fixed: these are regression tests).
  *
  * export.ts/import.ts reach `window` and the XLSX global at load time (see
  * the note in renderers/detail.test.ts), so both are stood in before the
@@ -14,9 +13,6 @@ import { createRequire } from 'node:module';
 (globalThis as any).window = (globalThis as any).window ?? {};
 (globalThis as any).XLSX = createRequire(import.meta.url)('../public/js/vendor/xlsx.full.min.js');
 const XLSX = (globalThis as any).XLSX;
-
-/** A known defect: expected to fail. SHOW_DEFECTS=1 runs it as a normal test, to see the real error. */
-const defect = process.env.SHOW_DEFECTS ? it : it.fails;
 
 const { getFieldLabel, buildWorksheet, buildSwitchNetworksSheet, buildSwitchPortsSheet, buildMap } = await import('./export.js');
 const { buildImportHeaderMap } = await import('./import.js');
@@ -40,8 +36,9 @@ describe('Networks sheet: column headers the importer recognises [NET-07]', () =
     }
   });
 
-  defect('every type-specific field has an importable header whichever type comes first', () => {
-    // The exporter labels ALL columns from the first network only (export.ts buildWorksheet → items[0]).
+  it('every type-specific field has an importable header whichever type comes first', () => {
+    // buildWorksheet labels every column from the first network; getFieldLabel
+    // must still find each key's own label (export.ts getFieldLabel).
     const unrecognised: string[] = [];
     const typeField = ENTITY.networks.fields.find(f => f.key === 'networkType');
     const types = typeField && 'options' in typeField ? [...(typeField.options || [])] : [];
@@ -57,7 +54,7 @@ describe('Networks sheet: column headers the importer recognises [NET-07]', () =
     expect([...new Set(unrecognised)]).toEqual([]);
   });
 
-  defect('a DeviceNet network\'s power supply survives when an Ethernet network is exported first', () => {
+  it('a DeviceNet network\'s power supply survives when an Ethernet network is exported first', () => {
     const items = [net('a-eth', 'Ethernet', { ipRange: '192.0.2.0/24' }), net('b-dnet', 'DeviceNet', { powerId: 'power-1', baudRate: '250K' })];
     const refs = { networks: buildMap(items), power: buildMap([{ id: 'power-1', name: 'Test Power 1' }]) } as any;
     const headers = headersOf(buildWorksheet(items as any, 'networks', refs));
@@ -77,12 +74,12 @@ describe('Switch sheets keep what the switch tables hold [NET-07]', () => {
   };
   const refs = { networks: buildMap(nets as any), assets: buildMap([rack, sw] as any) } as any;
 
-  defect('the Switch Networks sheet carries each VLAN\'s IP address, subnet and gateway', () => {
+  it('the Switch Networks sheet carries each VLAN\'s IP address, subnet and gateway', () => {
     const [row] = rowsOf(buildSwitchNetworksSheet([sw] as any, refs));
     expect(row).toMatchObject({ 'IP Address': '192.0.2.1', 'Subnet Mask': '255.255.255.0', 'Gateway': '192.0.2.254' });
   });
 
-  defect('the Switch Ports sheet says which PLC card a port is wired to', () => {
+  it('the Switch Ports sheet says which PLC card a port is wired to', () => {
     const [row] = rowsOf(buildSwitchPortsSheet([sw] as any, refs));
     expect(Object.entries(row).some(([h, v]) => /slot/i.test(h) && String(v) === '1')).toBe(true);
   });
