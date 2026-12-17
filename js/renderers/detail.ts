@@ -3,15 +3,16 @@ import type { EntityConfig, EntityType, FieldDef, FormType } from '../entity-con
 import type { EditHistoryEntry } from '../state.js';
 import type { MediaRef } from '../media.js';
 
-import { getById, setSetting, upsert } from '../db.js';
+import { getById, putRaw, setSetting, upsert } from '../db.js';
 import { mergeMediaChanges, mergeTableRows, remapSwitchPortSlots, withSlotUids } from '../integrity.js';
-import { ASSET_CLASS_NETWORK_PORTS, ASSIGN_STORE_MAP, CARD_TYPE_IO_TYPES, CARD_TYPE_NET_TYPES, CARD_TYPE_TERMINAL_TYPES, ENTITY, FORM_TYPE, ICON_BACK, ICON_CHEVRON, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_DUPLICATE, ICON_GRIP, ICON_RM, PLC_CARD_TYPE_FIELDS } from '../entity-config.js';
+import { ASSET_CLASS_NETWORK_PORTS, ASSIGN_STORE_MAP, CARD_TYPE_IO_TYPES, CARD_TYPE_NET_TYPES, CARD_TYPE_TERMINAL_TYPES, ENTITY, LEGACY_ASSET_NETWORK_KEYS, LEGACY_SLOT_NETWORK_KEYS, FORM_TYPE, ICON_BACK, ICON_CHEVRON, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_DUPLICATE, ICON_GRIP, ICON_RM, PLC_CARD_TYPE_FIELDS } from '../entity-config.js';
 import { confirm, el, freshRecords, refreshAll, showToast, state } from '../state.js';
-import { buildDetailCompletenessHtml, buildEnumOptions, buildLegacyNetworkPortRow, buildRefOptions, debounce, esc, formatNetworkPortLabels, getEffectiveFields, getEntityNetworkPorts, isSwitchAsset, itemTables, renumberSlots, resolveFieldOptions, resolveRefName, sortByName } from '../utils.js';
+import { buildDetailCompletenessHtml, buildEnumOptions, buildRefOptions, debounce, dropOtherTypeFields, esc, formatNetworkPortLabels, getEffectiveFields, getEntityNetworkPorts, isSwitchAsset, itemTables, renumberSlots, resolveFieldOptions, resolveRefName, sortByName } from '../utils.js';
 import { entityHasMedia, loadMedia, revokeBlobUrlsInContainer, toMediaRefs } from '../media.js';
 import { IO_SIGNAL_OPTS, IO_WIRING_OPTS, renderItemTableDetail, renderMediaGallery, renderMediaSlot, renderNetworkPortsTableDetail, renderPowerBusTableDetail, renderSwitchNetworksTableDetail, renderSwitchPortsTableDetail } from './tables.js';
-import { cascadePanelAreaToAssets, deleteItem, duplicateItem, validateRequiredFields, validateSlotUniqueIp, validateUniqueIp, validateUniqueName } from '../operations.js';
+import { cascadePanelAreaToAssets, deleteItem, duplicateItem, validateNetworkVlanUse, validateRequiredFields, validateSlotUniqueIp, validateUniqueIp, validateUniqueName } from '../operations.js';
 import { downloadEntityMediaToDevice } from '../export.js';
+import { upgradeLegacyNetworkLinks } from '../network-migration.js';
 import { cardHTML, cardThumbHtml, closeDetail, openAssignOrCreate, openDetail, openSheet, openSlotDetail, openSlotForm, refreshHistoryUi } from '../app.js';
 /* ============================================================
    DETAIL VIEW RENDERERS
@@ -46,8 +47,9 @@ export async function renderDetail({ preserveScroll = false }: { preserveScroll?
 export async function renderSlotDetail(savedScroll: number): Promise<void> {
   const id = state.detailId as string;
   await refreshAll();
-  const rack = state.refs.assets?.[id];
-  if (!rack) { closeDetail(); return; }
+  const storedRack = state.refs.assets?.[id];
+  if (!storedRack) { closeDetail(); return; }
+  const rack = await loadUpgradedAsset(storedRack);
   const slotNumber = state.detailSlotNumber;
   const slot = rack.slots?.find((s: any) => s.slotNumber === slotNumber);
   if (!slot) { closeDetail(); return; } // empty slot — shouldn't normally reach here
@@ -402,12 +404,16 @@ export function buildEditableFieldHtml(f: FieldDef, item: any): string {
  * reset; media and wiring state are re-loaded from the saved item).  Navigation away
  * from the panel while changes are pending triggers an unsaved-changes prompt.
  */
-export async function renderEntityDetail(savedScroll: number): Promise<void> {
+export async function renderEntityDetail(savedScroll: number, carried?: Record<string, any>): Promise<void> {
   const type = state.detailType as EntityType;
   const id   = state.detailId as string;
   const cfg  = ENTITY[type];
-  const item = await getById(type, id);
-  if (!item) { state.detailStack = []; closeDetail(); return; }
+  const stored = await getById(type, id);
+  if (!stored) { state.detailStack = []; closeDetail(); return; }
+  const loaded = type === 'assets' ? await loadUpgradedAsset(stored) : stored;
+  // `carried` = unsaved field edits kept across a re-render (rerenderKeepingEdits):
+  // render as if they were saved, and keep them pending below.
+  const item = carried ? { ...loaded, ...carried } : loaded;
   await refreshAll();
 
   /* ------------------------------------------------------------------
@@ -444,14 +450,11 @@ export async function renderEntityDetail(savedScroll: number): Promise<void> {
   }
 
   // Load network ports table state for asset classes with a Network Ports UI
-  // (Field Device, HMI — see ASSET_CLASS_NETWORK_PORTS). Legacy records with
-  // only a scalar networkId get a synthesized "Port 1" row so the value isn't
-  // silently dropped (see buildLegacyNetworkPortRow).
+  // (Field Device, HMI — see ASSET_CLASS_NETWORK_PORTS). A legacy single-network
+  // record was already upgraded into networkPorts[] above (loadUpgradedAsset).
   const showAssetNetworkPorts = type === 'assets' && ASSET_CLASS_NETWORK_PORTS.has(item.assetClass);
   if (showAssetNetworkPorts) {
-    state.detailAssetNetworkPorts = item.networkPorts?.length
-      ? item.networkPorts.map((r: any) => ({ ...r }))
-      : (item.networkId ? [buildLegacyNetworkPortRow(item)] : []);
+    state.detailAssetNetworkPorts = (item.networkPorts || []).map((r: any) => ({ ...r }));
   }
   _tableBaseline = snapshotTables(buildDetailItem(type, item), entityTableKeys(type, item));
 
@@ -488,12 +491,18 @@ export async function renderEntityDetail(savedScroll: number): Promise<void> {
   const PHYSICAL_SECTIONS = new Set(['Physical Sizing', 'Backpanel Sizing', 'Clearance']);
   let detailSectionCards  = '';
   let physicalSectionCards = '';
+  // After a type change (rerenderKeepingEdits), open the sections holding the
+  // fields that just appeared, so the new type's fields are seen and can be filled.
+  const keysBefore = carried ? new Set(getEffectiveFields(type, loaded).map(f => f.key)) : null;
+  const newSections = new Set(keysBefore
+    ? getEffectiveFields(type, item).filter(f => !keysBefore.has(f.key)).map(f => f.section)
+    : []);
   for (const [section, rows] of sectionMap) {
     if (!section) continue;
     if (PHYSICAL_SECTIONS.has(section)) {
       physicalSectionCards += buildCollapsibleCard(section, rows.join(''));
     } else {
-      detailSectionCards += buildCollapsibleCard(section, rows.join(''));
+      detailSectionCards += buildCollapsibleCard(section, rows.join(''), { expanded: newSections.has(section) });
     }
   }
 
@@ -796,6 +805,7 @@ export async function renderEntityDetail(savedScroll: number): Promise<void> {
       state.detailChanges[key] = control.value;
       control.classList.remove('field-invalid');
       armAutosave();
+      if (FIELD_SET_KEYS.has(key)) void rerenderKeepingEdits();
     });
   });
 
@@ -1036,6 +1046,12 @@ export async function renderEntityDetail(savedScroll: number): Promise<void> {
   // Scroll is on the inner .det-panel-scroll, not el.detail itself.
   const scrollEl = el.detail.querySelector('.det-panel-scroll');
   if (scrollEl) scrollEl.scrollTop = savedScroll;
+
+  // Edits carried across a re-render are still unsaved: queue them again.
+  if (carried && Object.keys(carried).length) {
+    state.detailChanges = { ...carried };
+    armAutosave();
+  }
 }
 
 export function buildCollapsibleCard(title: string, bodyHtml: string, { expanded = false }: { expanded?: boolean } = {}): string {
@@ -1208,9 +1224,10 @@ export function buildDetailItem(type: EntityType, item: DbRecord): DbRecord {
 
   if (type === 'assets' && ASSET_CLASS_NETWORK_PORTS.has(item.assetClass)) {
     updatedItem.networkPorts = state.detailAssetNetworkPorts.map(p => ({ ...p }));
-    ['networkId', 'ipAddress', 'subnetMask', 'gateway', 'nodeAddress'].forEach(k => delete updatedItem[k]);
+    LEGACY_ASSET_NETWORK_KEYS.forEach(k => delete updatedItem[k]);
   }
 
+  dropOtherTypeFields(type, updatedItem);
   return updatedItem;
 }
 
@@ -1229,6 +1246,14 @@ export function validateDetailItem(type: EntityType, item: DbRecord): DetailVali
     }
   }
 
+  if (type === 'networks') {
+    const vlanError = validateNetworkVlanUse(item, state.cache.assets || []);
+    if (vlanError) {
+      const field = getEffectiveFields(type, item).find(f => f.key === 'networkType') || null;
+      return { ok: false, kind: 'conflict', field, message: vlanError };
+    }
+  }
+
   const nameError = validateUniqueName(type, item);
   if (nameError) {
     const field = getEffectiveFields(type, item).find(f => f.key === 'name') || null;
@@ -1241,6 +1266,42 @@ export function validateDetailItem(type: EntityType, item: DbRecord): DetailVali
   }
 
   return { ok: true };
+}
+
+/**
+ * Fields whose value decides which other fields the record has (a network's
+ * type picks its protocolFields). Changing one re-renders the field list at
+ * once, as the sheet form already does (form.ts renderProtocolFields).
+ */
+const FIELD_SET_KEYS = new Set(['networkType']);
+
+/**
+ * Re-renders the open record with its unsaved field edits kept and still
+ * pending, so a new network type's fields appear before anything is saved.
+ * It can't save first: a type with a required field (Serial → Protocol) fails
+ * validation until that field is on screen and filled (NET-03).
+ */
+async function rerenderKeepingEdits(): Promise<void> {
+  const carried = { ...state.detailChanges };
+  await detailWritesIdle();   // an earlier tick may still be writing this record
+  const scrollEl = el.detail.querySelector('.det-panel-scroll');
+  await renderEntityDetail(scrollEl?.scrollTop ?? 0, carried);
+}
+
+/**
+ * Returns the asset an editor should load: a legacy single-network record (see
+ * network-migration.ts) is upgraded into networkPorts[] and stored first, so
+ * autosave's merge baseline matches what is in the database. Without this the
+ * first autosave merged a synthesized "Port 1" against a stored record with no
+ * ports, kept the empty stored table, and dropped the link (NET-01, NET-14).
+ * Written with putRaw: a shape upgrade is not a user edit.
+ */
+async function loadUpgradedAsset(asset: DbRecord): Promise<DbRecord> {
+  const upgraded = upgradeLegacyNetworkLinks(asset);
+  if (!upgraded) return asset;
+  await putRaw('assets', upgraded);
+  patchCacheRecord('assets', upgraded);
+  return upgraded;
 }
 
 /** Patches the single changed record into state.cache/state.refs — no full refreshAll(). */
@@ -1334,8 +1395,7 @@ export function buildSlotDetailItem(rack: DbRecord, slotNumber: number): { updat
 
   if (CARD_TYPE_NET_TYPES.has(slot.cardType)) {
     updatedSlot.networkPorts = state.detailSlotNetworkPorts.map(p => ({ ...p }));
-    ['networkId', 'protocol', 'ipAddress', 'subnetMask', 'gateway', 'nodeAddress']
-      .forEach(k => delete updatedSlot[k]);
+    LEGACY_SLOT_NETWORK_KEYS.forEach(k => delete updatedSlot[k]);
   }
 
   const slots = [...rack.slots];

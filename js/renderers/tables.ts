@@ -4,7 +4,7 @@ import type { NetworkPortEntry } from '../utils.js';
 
 import { CARD_TYPE_NET_TYPES, ENTITY, ICON_RM } from '../entity-config.js';
 import { $, showToast, state } from '../state.js';
-import { buildNetworkOptions, errorMessage, esc, getEntityNetworkPorts, getIpPrefix, getNetworkAddrFields } from '../utils.js';
+import { buildNetworkOptions, errorMessage, esc, getEntityNetworkPorts, getIpPrefix, getNetworkAddrFields, nextPortNumber } from '../utils.js';
 import { CAMERA_ACCEPT, LIBRARY_ACCEPT, createMediaUrl, isVideoMime, processMediaFile, revokeBlobUrlsInContainer, saveNewMedia } from '../media.js';
 import { openMediaLightbox } from '../lightbox.js';
 /* ============================================================
@@ -858,8 +858,7 @@ export function _renderNetworkPortsTable(
 
   // Add port — assign next stable ordinal (never re-sequences existing port numbers), re-render
   container.querySelector('.np-add')?.addEventListener('click', () => {
-    const nextNum = ports.length > 0 ? Math.max(...ports.map(p => p.portNumber || 0)) + 1 : 1;
-    ports.push({ portNumber: nextNum, networkId: '' });
+    ports.push({ portNumber: nextPortNumber(ports), networkId: '' });
     onDirty?.();
     doRerender();
   });

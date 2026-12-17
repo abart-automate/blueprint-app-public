@@ -4,7 +4,8 @@ import type { EditableMediaItem } from '../state.js';
 import { ENTITY } from '../entity-config.js';
 import { el, loadCache, showToast, state } from '../state.js';
 import { upsert } from '../db.js';
-import { buildEnumOptions, buildRefOptions, esc } from '../utils.js';
+import type { FieldDef } from '../entity-config.js';
+import { buildEnumOptions, buildRefOptions, esc, getEffectiveFields } from '../utils.js';
 import { markFormMediaStart, revokeFormMediaUrls, toMediaRefs } from '../media.js';
 import { renderMediaGallery } from './tables.js';
 import { validateRequiredFields, validateUniqueName, _field } from '../operations.js';
@@ -37,6 +38,14 @@ const QUICK_FIELDS: Record<EntityType, string[]> = {
   networks: ['name', 'networkType', 'description'],
   assets:   ['name', 'assetClass', 'assetSubclass', 'panelId', 'description'],
 };
+
+/**
+ * Required fields the chosen type/class adds on top of QUICK_FIELDS (e.g. a
+ * Serial network's Protocol), currently rendered in #qa-required-wrap. Without
+ * them a record that needs one could never be saved here, and Quick Add is the
+ * only way to create a network (NET-02). Saved alongside QUICK_FIELDS.
+ */
+let qaExtraKeys: string[] = [];
 
 /* ---- OPEN / CLOSE ---- */
 
@@ -121,8 +130,11 @@ function buildQaField(key: string, type: EntityType): string {
     ...(Object.values((ENTITY as any)[type]?.subclassFields || {}).flat() as any[]),
   ];
   const f = allFields.find(fd => fd.key === key);
-  if (!f) return '';
+  return f ? buildQaFieldHtml(f) : '';
+}
 
+/** The markup for one field definition (text, textarea, enum or ref). */
+function buildQaFieldHtml(f: FieldDef | any): string {
   const requiredMark = f.required ? '<span class="req">*</span>' : '';
 
   if (f.type === 'text' || f.type === 'textarea') {
@@ -180,6 +192,9 @@ async function renderQuickAddFields(type: EntityType): Promise<void> {
     }
   }
 
+  // Required fields that depend on the type/class chosen above (see qaExtraKeys)
+  html += `<div id="qa-required-wrap"></div>`;
+
   el.qaBody.innerHTML = html;
 
   // Wire assetClass → assetSubclass cascade for assets
@@ -199,6 +214,15 @@ async function renderQuickAddFields(type: EntityType): Promise<void> {
     syncSubclass();
   }
 
+  qaExtraKeys = [];
+  syncRequiredFields(type);
+  // Wired after the class → subclass cascade above so it sees the rebuilt
+  // subclass list. Any discriminator (Network Type, Device Class, Subtype) can change which
+  // fields are required, so re-check on every select change in the base fields.
+  el.qaBody.querySelectorAll('select').forEach(sel => {
+    if (!sel.closest('#qa-required-wrap')) sel.addEventListener('change', () => syncRequiredFields(type));
+  });
+
   // Media gallery (skip for entity types with noImages: true)
   const cfg = ENTITY[type];
   if (!cfg.noImages) {
@@ -217,6 +241,39 @@ async function renderQuickAddFields(type: EntityType): Promise<void> {
   }
 }
 
+/** Reads the current values of the given quick-add fields into a plain record. */
+function readQaValues(keys: string[]): Record<string, any> {
+  const item: Record<string, any> = {};
+  for (const key of keys) {
+    const input = _field(`f-${key}`);
+    if (!input) continue;
+    const val = input.value;
+    item[key] = (input.tagName === 'SELECT' && !val) ? '' : val.trim?.() ?? val;
+  }
+  return item;
+}
+
+/**
+ * Renders the required fields the current selections add (getEffectiveFields
+ * minus QUICK_FIELDS) into #qa-required-wrap, keeping any value already chosen
+ * for a field that stays.
+ */
+function syncRequiredFields(type: EntityType): void {
+  const wrap = document.getElementById('qa-required-wrap');
+  if (!wrap) return;
+  const kept = readQaValues(qaExtraKeys);
+  const extra = getEffectiveFields(type, readQaValues(QUICK_FIELDS[type]))
+    .filter(f => f.required && !QUICK_FIELDS[type].includes(f.key));
+  const keys = extra.map(f => f.key);
+  if (keys.join() === qaExtraKeys.join()) return;   // same fields: leave the inputs alone
+  wrap.innerHTML = extra.map(buildQaFieldHtml).join('');
+  for (const [key, val] of Object.entries(kept)) {
+    const input = _field(`f-${key}`) as HTMLInputElement | null;
+    if (input && keys.includes(key)) input.value = val;
+  }
+  qaExtraKeys = keys;
+}
+
 /* ---- SAVE ---- */
 
 /**
@@ -231,14 +288,9 @@ export async function saveQuickAdd(): Promise<void> {
     return;
   }
 
-  // Collect field values from the rendered quick-add fields
-  const item: Record<string, any> = {};
-  for (const key of QUICK_FIELDS[type]) {
-    const el2 = _field(`f-${key}`);
-    if (!el2) continue;
-    const val = el2.value;
-    item[key] = (el2.tagName === 'SELECT' && !val) ? '' : val.trim?.() ?? val;
-  }
+  // Collect field values from the rendered quick-add fields, including the
+  // type-dependent required ones (qaExtraKeys)
+  const item = readQaValues([...QUICK_FIELDS[type], ...qaExtraKeys]);
 
   // Validate required fields and name uniqueness
   const missingField = validateRequiredFields(type, item);

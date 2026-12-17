@@ -1,6 +1,6 @@
 import type { Page } from '@playwright/test';
 import { test, expect } from './fixtures.js';
-import { readRecord, readStore, type Rec } from './helpers/db.js';
+import { readRecord, readStore, seed, type Rec } from './helpers/db.js';
 import { goTo, nameInput, openFromList, POLL } from './helpers/nav.js';
 import { networkPlant, NET, NIDS } from './fixtures/network-plant.js';
 
@@ -30,12 +30,14 @@ async function expandSection(page: Page, label: RegExp): Promise<void> {
   if ((await toggle.getAttribute('aria-expanded')) !== 'true') await toggle.click();
 }
 
-async function quickAddNetwork(page: Page, name: string, type: string): Promise<void> {
+/** Creates a network through Quick Add; `extra` sets any type-specific fields (e.g. a Serial protocol). */
+async function quickAddNetwork(page: Page, name: string, type: string, extra: Record<string, string> = {}): Promise<void> {
   await goTo(page, 'networks');
   await page.locator('#add-btn').click();
   await expect(page.locator('#qa-modal')).toHaveClass(/open/);
   await page.locator('#qa-body #f-name').fill(name);
   await page.locator('#qa-body #f-networkType').selectOption(type);
+  for (const [key, value] of Object.entries(extra)) await page.locator(`#qa-body #f-${key}`).selectOption(value);
   await page.locator('#qa-save').click();
 }
 
@@ -53,9 +55,18 @@ test.describe('network records', () => {
   }
 
   test('Quick Add creates a Serial network [NET-02]', async ({ app }) => {
-    test.fail(KNOWN, 'NET-02: Serial requires Protocol, which Quick Add does not show');
-    await quickAddNetwork(app, 'Test QA Serial', 'Serial');
-    await expect.poll(async () => (await readStore(app, 'networks')).some(n => n.name === 'Test QA Serial'), POLL).toBe(true);
+    // Picking Serial adds its required Protocol field to Quick Add.
+    await quickAddNetwork(app, 'Test QA Serial', 'Serial', { protocol: 'RS485' });
+    await expect.poll(async () => (await readStore(app, 'networks')).find(n => n.name === 'Test QA Serial')?.protocol, POLL).toBe('RS485');
+  });
+
+  test('Quick Add drops the Serial-only Protocol field when the type changes back [NET-02]', async ({ app }) => {
+    await goTo(app, 'networks');
+    await app.locator('#add-btn').click();
+    await app.locator('#qa-body #f-networkType').selectOption('Serial');
+    await expect(app.locator('#qa-body #f-protocol')).toBeVisible();
+    await app.locator('#qa-body #f-networkType').selectOption('Ethernet');
+    await expect(app.locator('#qa-body #f-protocol')).toHaveCount(0);
   });
 
   test('the network page shows the fields for its type', async ({ app }) => {
@@ -68,26 +79,47 @@ test.describe('network records', () => {
   });
 
   test('changing the type on the network page shows the new type\'s fields [NET-03]', async ({ app }) => {
-    test.fail(KNOWN, 'NET-03: the detail panel does not re-render on a type change');
-    await openFromList(app, 'networks', NET.ethB);
+    await openFromList(app, 'networks', NET.cnet);
     await field(app, 'networkType').selectOption('DH+');
     await expect(field(app, 'dhChannel')).toBeVisible({ timeout: 3_000 });
   });
 
   test('changing the type to Serial on the network page can be saved [NET-03]', async ({ app }) => {
-    test.fail(KNOWN, 'NET-03: Protocol is required but never shown, so the change cannot save');
     await openFromList(app, 'networks', NET.cnet);
     await field(app, 'networkType').selectOption('Serial');
-    await expect.poll(async () => (await network(app, NET.cnet))?.networkType, POLL).toBe('Serial');
+    // The required Protocol appears at once; the type change saves once it is filled.
+    await field(app, 'protocol').selectOption('RS485');
+    await expect.poll(async () => (await network(app, NET.cnet))?.protocol, POLL).toBe('RS485');
+    expect((await network(app, NET.cnet))?.networkType).toBe('Serial');
+  });
+
+  test('an unsaved name edit survives a type change on the network page [NET-03]', async ({ app }) => {
+    await openFromList(app, 'networks', NET.cnet);
+    await nameInput(app).fill('Test ControlNet 2');
+    await field(app, 'networkType').selectOption('DH+');
+    await expect(field(app, 'dhChannel')).toBeVisible();
+    await expect(nameInput(app)).toHaveValue('Test ControlNet 2');
+    await expect.poll(async () => (await network(app, NET.cnet))?.name, POLL).toBe('Test ControlNet 2');
+    expect((await network(app, NET.cnet))?.networkType).toBe('DH+');
   });
 
   test('changing a network away from Ethernet drops its Ethernet-only settings [NET-08]', async ({ app }) => {
-    test.fail(KNOWN, 'NET-08: ipRange/gateway/vlanId stay stored (and exported) after the type change');
+    // A network no switch uses as a VLAN (see NET-18 for one that is).
+    const id = 'network-test-eth-c';
+    const stamp = { createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' };
+    await seed(app, { networks: [{ id, name: 'Test Network Ethernet C', networkType: 'Ethernet', ipRange: '203.0.113.0/24', gateway: '203.0.113.1', vlanId: '30', ...stamp }] });
+    await openFromList(app, 'networks', id);
+    await field(app, 'networkType').selectOption('ControlNet');
+    await expect.poll(async () => (await network(app, id))?.networkType, POLL).toBe('ControlNet');
+    const rec = await network(app, id);
+    expect({ ipRange: rec?.ipRange, gateway: rec?.gateway, vlanId: rec?.vlanId }).toEqual({ ipRange: undefined, gateway: undefined, vlanId: undefined });
+  });
+
+  test('a network a switch uses as a VLAN can\'t be changed away from Ethernet [NET-18]', async ({ app }) => {
     await openFromList(app, 'networks', NET.ethB);
     await field(app, 'networkType').selectOption('ControlNet');
-    await expect.poll(async () => (await network(app, NET.ethB))?.networkType, POLL).toBe('ControlNet');
-    const rec = await network(app, NET.ethB);
-    expect({ ipRange: rec?.ipRange, vlanId: rec?.vlanId }).toEqual({ ipRange: undefined, vlanId: undefined });
+    await expect(toast(app)).toContainText('VLANs must be Ethernet', { timeout: 5_000 });
+    expect((await network(app, NET.ethB))?.networkType).toBe('Ethernet');
   });
 
   test('renaming a network keeps its links and shows the new name on device cards', async ({ app }) => {
@@ -195,8 +227,20 @@ test.describe('network ports', () => {
 
 /* ------------------------------------------------------------------ */
 test.describe('legacy single-network records', () => {
+  // The fixture seeds these records in the pre-Network-Ports shape; the app's
+  // startup pass (js/network-migration.ts) moves them into networkPorts[].
+  test('startup moves old-style links into network ports without touching updatedAt [NET-01, NET-14]', async ({ app }) => {
+    const hmi = await asset(app, NIDS.legacyHmi);
+    expect(hmi?.networkId).toBeUndefined();
+    expect(hmi?.networkPorts).toEqual([{ portNumber: 1, networkId: NET.eth, ipAddress: '192.0.2.40', subnetMask: '255.255.255.0' }]);
+    const seeded = networkPlant.assets!.find(a => a.id === NIDS.legacyHmi)!;
+    expect(hmi?.updatedAt).toBe(seeded.updatedAt);   // a shape upgrade is not a user edit
+    const slot = (await asset(app, NIDS.legacyRack))?.slots?.[0];
+    expect(slot?.networkId).toBeUndefined();
+    expect(slot?.networkPorts).toEqual([{ portNumber: 1, networkId: NET.cnet, nodeAddress: '3' }]);
+  });
+
   test('editing another field on an old-style HMI keeps its network link [NET-01]', async ({ app }) => {
-    test.fail(KNOWN, 'NET-01: the merge keeps the stored (empty) port table and the legacy networkId is deleted');
     await openFromList(app, 'assets', NIDS.legacyHmi);
     await field(app, 'manufacturer').fill('Test Maker');
     await expect.poll(async () => (await asset(app, NIDS.legacyHmi))?.manufacturer, POLL).toBe('Test Maker');
@@ -206,7 +250,6 @@ test.describe('legacy single-network records', () => {
   });
 
   test('editing an old-style HMI\'s port does not warn about another tab [NET-01]', async ({ app }) => {
-    test.fail(KNOWN, 'NET-01: the legacy baseline differs from the stored table, which reads as a concurrent edit');
     await openFromList(app, 'assets', NIDS.legacyHmi);
     await detail(app).locator('#det-asset-network-ports-container [data-key="ipAddress"]').first().fill('192.0.2.41');
     await expect.poll(async () => (await asset(app, NIDS.legacyHmi))?.networkPorts?.[0]?.ipAddress, POLL).toBe('192.0.2.41');
@@ -214,14 +257,12 @@ test.describe('legacy single-network records', () => {
   });
 
   test('an old-style PLC card shows its network on its ports list [NET-14]', async ({ app }) => {
-    test.fail(KNOWN, 'NET-14: card ports are not built from the legacy networkId, so the card shows no ports');
     await openFromList(app, 'assets', NIDS.legacyRack);
     await detail(app).locator('.rack-slot-row[data-slot-num="0"] .rack-slot-hdr').click();
     await expect(detail(app).locator('#det-network-ports-container .np-port-row')).toHaveCount(1);
   });
 
   test('editing an old-style PLC card keeps its network link [NET-14]', async ({ app }) => {
-    test.fail(KNOWN, 'NET-14: saving the card deletes networkId/nodeAddress and writes no port');
     await openFromList(app, 'assets', NIDS.legacyRack);
     await detail(app).locator('.rack-slot-row[data-slot-num="0"] .rack-slot-hdr').click();
     await expect(nameInput(app)).toHaveValue('Test Legacy Comms');
@@ -332,7 +373,6 @@ test.describe('network page and cards', () => {
   });
 
   test('a network used only by an old-style PLC card counts it on the list card [NET-14]', async ({ app }) => {
-    test.fail(KNOWN, 'NET-14: the list count reads networkPorts only; the network page also reads the legacy networkId');
     await openFromList(app, 'networks', NET.cnet);
     await expect(detail(app).locator('.det-section-toggle', { hasText: 'Assets' })).toContainText('Assets (1)');
     await detail(app).locator('#det-back').click();
@@ -348,10 +388,10 @@ test.describe('network page and cards', () => {
   });
 
   test('"+ Add Assets" on a network page connects the new device through a network port [NET-04]', async ({ app }) => {
-    test.fail(KNOWN, 'NET-04: the new asset gets the legacy scalar networkId, not a port');
     await openFromList(app, 'networks', NET.ethB);
     await expandSection(app, /Assets/);
     await detail(app).locator('[data-add-child="assets"]').click();
+    await app.locator('#picker-create-new').click();
     const sheet = app.locator('#form-sheet');
     await sheet.locator('#f-name').fill('Test HMI From Network');
     await sheet.locator('#f-assetClass').selectOption('HMI');
@@ -360,6 +400,19 @@ test.describe('network page and cards', () => {
     const created = (await readStore(app, 'assets')).find(a => a.name === 'Test HMI From Network');
     expect({ networkId: created?.networkId, ports: created?.networkPorts?.map((p: Rec) => p.networkId) })
       .toEqual({ networkId: undefined, ports: [NET.ethB] });
+  });
+
+  test('"+ Add Assets" on a network page offers existing devices and adds a port to the one picked [NET-04]', async ({ app }) => {
+    await openFromList(app, 'networks', NET.ethB);
+    await expandSection(app, /Assets/);
+    await detail(app).locator('[data-add-child="assets"]').click();
+    // The Field Device is already on this network, so only the HMIs are offered.
+    await expect(app.locator(`.picker-item[data-id="${NIDS.fieldDevice}"]`)).toHaveCount(0);
+    await app.locator(`.picker-item[data-id="${NIDS.hmi}"]`).click();
+    await app.locator('#form-save').click();
+    await expect.poll(async () => (await asset(app, NIDS.hmi))?.networkPorts?.map((p: Rec) => p.networkId), POLL)
+      .toEqual([NET.eth, NET.ethB]);
+    expect((await asset(app, NIDS.hmi))?.networkPorts?.[1]?.portNumber).toBe(2);
   });
 });
 
@@ -388,36 +441,33 @@ test.describe('two tabs', () => {
 /* ------------------------------------------------------------------ */
 test.describe('deleting a network', () => {
   test('the delete dialog counts every connected device [NET-05]', async ({ app }) => {
-    test.fail(KNOWN, 'NET-05: only old-style scalar links are counted (1 of 5)');
     await goTo(app, 'networks');
     await app.locator(`#app-main .card-delete-btn[data-id="${NET.eth}"]`).click();
-    await app.locator('#confirm-yes').click();
-    await expect(app.locator('#confirm-msg')).toContainText('5', { timeout: 3_000 });
+    // Same count as the network's list card (5): ports, VLANs and the old-style HMI.
+    await expect(app.locator('#confirm-msg')).toContainText('5 assets will be disconnected');
   });
 
   test('deleting a network never offers to delete the devices on it [NET-05]', async ({ app }) => {
-    test.fail(KNOWN, 'NET-05: a second "Delete associated items?" dialog offers to delete devices with an old-style link');
     await goTo(app, 'networks');
     await app.locator(`#app-main .card-delete-btn[data-id="${NET.eth}"]`).click();
     await app.locator('#confirm-yes').click();
     await expect.poll(async () => (await readStore(app, 'networks')).some(n => n.id === NET.eth), POLL).toBe(false);
   });
 
-  test('answering "Delete" to both delete dialogs keeps the devices [NET-05]', async ({ app }) => {
-    test.fail(KNOWN, 'NET-05: the second "Delete" deletes the old-style HMI along with the network');
+  test('deleting a network keeps its devices and disconnects them [NET-05]', async ({ app }) => {
     await goTo(app, 'networks');
     await app.locator(`#app-main .card-delete-btn[data-id="${NET.eth}"]`).click();
-    await app.locator('#confirm-yes').click();                       // "Delete Network"
-    await expect(app.locator('#confirm-title')).toHaveText('Delete associated items?');
-    await app.locator('#confirm-yes').click();                       // "Delete associated items?"
+    await expect(app.locator('#confirm-msg')).toContainText('disconnected, not deleted');
+    await app.locator('#confirm-yes').click();
     await expect.poll(async () => (await readStore(app, 'networks')).some(n => n.id === NET.eth), POLL).toBe(false);
-    expect(await asset(app, NIDS.legacyHmi)).toBeTruthy();
+    // The device survives; its port stays but no longer points at the network.
+    expect((await asset(app, NIDS.legacyHmi))?.networkPorts?.[0]?.networkId).toBe('');
   });
 
   test('deleting a network used by an old-style PLC card unlinks the card', async ({ app }) => {
     await goTo(app, 'networks');
     await app.locator(`#app-main .card-delete-btn[data-id="${NET.cnet}"]`).click();
     await app.locator('#confirm-yes').click();
-    await expect.poll(async () => (await asset(app, NIDS.legacyRack))?.slots?.[0]?.networkId, POLL).toBe('');
+    await expect.poll(async () => (await asset(app, NIDS.legacyRack))?.slots?.[0]?.networkPorts?.[0]?.networkId, POLL).toBe('');
   });
 });

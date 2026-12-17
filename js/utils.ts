@@ -127,6 +127,22 @@ export function getEffectiveFields(type: EntityType, item: Record<string, any> |
   return [...base, ...proto, ...classF, ...subclassF, ...cardTypeF, ...networkTypeF];
 }
 
+/**
+ * Deletes, in place, values of protocol fields that belong to a network type
+ * other than the record's current one (e.g. an Ethernet ipRange/gateway/vlanId
+ * left on a network changed to ControlNet). Without this they stayed stored and
+ * exported but were never shown again (NET-08). Keys the current type also
+ * uses are kept. Shared by the sheet form's save and detail autosave.
+ */
+export function dropOtherTypeFields(type: EntityType, item: Record<string, any>): void {
+  const byType = ENTITY[type].protocolFields;
+  if (!byType) return;
+  const keep = new Set(getEffectiveFields(type, item).map(f => f.key));
+  for (const fields of Object.values(byType)) {
+    for (const f of fields) if (!keep.has(f.key)) delete item[f.key];
+  }
+}
+
 export function itemTables(type: EntityType, item: Record<string, any> | undefined | null): ItemTableDef[] {
   const cfg = ENTITY[type];
   return [
@@ -194,6 +210,21 @@ export function buildLegacyNetworkPortRow(item: Record<string, any>): { portNumb
     if (item[key]) row[key] = item[key];
   }
   return row;
+}
+
+/** The number for a new network port: one past the highest in use (1 for none). */
+export function nextPortNumber(ports: ReadonlyArray<{ portNumber?: number | string }> | undefined | null): number {
+  return (ports || []).reduce((max, p) => Math.max(max, Number(p.portNumber) || 0), 0) + 1;
+}
+
+/**
+ * A copy of the asset with one more network port, on `networkId`. How a device
+ * is connected to a network from the network's side ("+ Add Assets" on a
+ * network page), instead of the legacy scalar networkId (NET-04).
+ */
+export function withAddedNetworkPort<T extends Record<string, any>>(asset: T, networkId: string): T {
+  const ports = asset.networkPorts || [];
+  return { ...asset, networkPorts: [...ports, { portNumber: nextPortNumber(ports), networkId }] };
 }
 
 export function getIpPrefix(ipRange: string | undefined | null): string {

@@ -5,9 +5,9 @@ import type { JsonExportData, JsonExportRoot } from './json-format.js';
 import type { ExportRoot, ScopeSource } from './export-scope.js';
 
 import { ENTITY_STORES, getAll, getAllKeys, getById, getSetting, remove, removeMany, replaceStores, setSetting, upsert } from './db.js';
-import { ASSET_CLASS_NETWORK_PORTS, CARD_TYPE_IO_TYPES, CARD_TYPE_NET_TYPES, CARD_TYPE_TERMINAL_TYPES, ENTITY, FORM_TYPE, PLC_CARD_TYPE_FIELDS } from './entity-config.js';
+import { ASSET_CLASS_NETWORK_PORTS, CARD_TYPE_IO_TYPES, CARD_TYPE_NET_TYPES, CARD_TYPE_TERMINAL_TYPES, ENTITY, FORM_TYPE, LEGACY_ASSET_NETWORK_KEYS, PLC_CARD_TYPE_FIELDS, linksViaNetworkPort } from './entity-config.js';
 import { $, confirm, confirmThreeWay, el, freshRecords, promptInput, refreshAll, showToast, state } from './state.js';
-import { assertNever, errorMessage, esc, getEffectiveFields, isSwitchAsset, itemTables, renumberSlots } from './utils.js';
+import { assertNever, dropOtherTypeFields, errorMessage, esc, getEffectiveFields, isSwitchAsset, itemTables, renumberSlots, withAddedNetworkPort } from './utils.js';
 import { classifyMediaEntry, collectEntityMedia, countInlineEntries, importInlineMedia, isMediaRef, mapEntityMediaAsync, revokeAllMediaUrls, sanitizeFilename, toMediaRef, toMediaRefs } from './media.js';
 import { collectReferencedMediaIds } from './media-migration.js';
 import { flushPendingAutosave, renderDetail, resetAutosaveSession } from './renderers/detail.js';
@@ -89,7 +89,11 @@ export async function savePickerForm(): Promise<void> {
   if (!selected?.size) return;
   for (const id of selected) {
     const existing = (state.refs as Record<string, Record<string, DbRecord>>)[childType]?.[id];
-    if (existing) await upsert(childType, { ...existing, [parentField]: parentId });
+    if (!existing) continue;
+    // From a network page the device gets a port on it, not a networkId (NET-04).
+    await upsert(childType, linksViaNetworkPort(childType, parentField)
+      ? withAddedNetworkPort(existing, parentId)
+      : { ...existing, [parentField]: parentId });
   }
   await refreshAll();
   const count = selected.size;
@@ -227,6 +231,18 @@ export function validateSlotUniqueIp(rackId: string, slot: Record<string, any>, 
 }
 
 /**
+ * Error string if `item` (a network) is no longer Ethernet but a switch still
+ * uses it as a VLAN, else null. VLANs are Ethernet-only, so the type change
+ * would leave the switch on a network it can't carry (NET-18).
+ */
+export function validateNetworkVlanUse(item: Record<string, any>, allAssets: DbRecord[]): string | null {
+  if (!item.id || item.networkType === 'Ethernet') return null;
+  const users = allAssets.filter(a => a.switchNetworks?.some((sn: any) => sn.networkId === item.id)).map(a => a.name);
+  if (!users.length) return null;
+  return `VLANs must be Ethernet, and ${users.join(', ')} ${users.length > 1 ? 'use' : 'uses'} this network as a VLAN. Remove it there first.`;
+}
+
+/**
  * Returns an error string if any other item in the store already has the same name, or null.
  */
 export function validateUniqueName(type: EntityType, item: Record<string, any>): string | null {
@@ -287,6 +303,8 @@ export async function saveEntityForm(): Promise<void> {
     }
   }
 
+  dropOtherTypeFields(type, item);   // e.g. Ethernet settings on a network now ControlNet
+
   // Switch/Router tables are state-driven, not form fields.
   if (type === 'assets') {
     const showTables = isSwitchAsset(item.assetClass, item.assetSubclass);
@@ -300,12 +318,16 @@ export async function saveEntityForm(): Promise<void> {
   // the legacy scalar fields it replaces (mirrors the PLC slot migration).
   if (type === 'assets' && ASSET_CLASS_NETWORK_PORTS.has(item.assetClass)) {
     item.networkPorts = state.formAssetNetworkPorts.map(p => ({ ...p }));
-    ['networkId', 'ipAddress', 'subnetMask', 'gateway', 'nodeAddress'].forEach(k => delete item[k]);
+    LEGACY_ASSET_NETWORK_KEYS.forEach(k => delete item[k]);
   }
 
   if (type === 'assets') {
     const ipError = validateUniqueIp(item, state.cache.assets || []);
     if (ipError) { showToast(ipError, 'error'); return; }
+  }
+  if (type === 'networks') {
+    const vlanError = validateNetworkVlanUse(item, state.cache.assets || []);
+    if (vlanError) { showToast(vlanError, 'error'); _field('f-networkType')?.focus(); return; }
   }
 
   const nameError = validateUniqueName(type, item);
@@ -328,7 +350,8 @@ export async function saveEntityForm(): Promise<void> {
 
   // Ensure preset fields are set if not captured from DOM (e.g. fields not yet rendered)
   if (state.formPreset && !state.formId) {
-    if (!item[state.formPreset.field]) item[state.formPreset.field] = state.formPreset.value;
+    // A preset can carry only `extra` (see openSheet's network-port preset).
+    if (state.formPreset.field && !item[state.formPreset.field]) item[state.formPreset.field] = state.formPreset.value;
     for (const [k, v] of Object.entries(state.formPreset.extra || {})) {
       if (!item[k]) item[k] = v;
     }
@@ -361,12 +384,26 @@ export async function saveEntityForm(): Promise<void> {
  * @param name - Display name for the confirm dialog
  */
 export async function deleteItem(type: EntityType, id: string, name: string): Promise<void> {
-  const ok = await confirm('Delete ' + ENTITY[type].label, `Delete "${name}"? This cannot be undone.`, { yesLabel: 'Delete' });
+  // Linked-only children (a network's devices — see linkOnly in entity-config)
+  // are disconnected, never deleted. Say so in the one confirm dialog, counted
+  // with the same countFn as the list card, rather than asking a second question
+  // whose "Delete" sits where the first dialog's did (NET-05).
+  const linkedDesc = _getChildren(type)
+    .filter(rel => rel.linkOnly)
+    .map(rel => ({ rel, n: rel.countFn ? rel.countFn((state.cache[rel.store] || []) as AssetChildLookup[], id) : (state.cache[rel.store] || []).filter(i => i[rel.field] === id).length }))
+    .filter(({ n }) => n > 0)
+    .map(({ rel, n }) => `${n} ${rel.label.toLowerCase()}`)
+    .join(', ');
+  const msg = `Delete "${name}"? `
+    + (linkedDesc ? `Its ${linkedDesc} will be disconnected, not deleted. ` : '')
+    + 'This cannot be undone.';
+  const ok = await confirm('Delete ' + ENTITY[type].label, msg, { yesLabel: 'Delete' });
   if (!ok) return;
 
-  // Collect direct children from cache
+  // Collect owned children from cache (linked-only ones are just unlinked below)
   const childRels: Array<{ label: string, store: EntityType, field: string, countFn?: (all: AssetChildLookup[], id: string) => number, items: DbRecord[] }> = [];
   for (const rel of _getChildren(type)) {
+    if (rel.linkOnly) continue;
     let items = (state.cache[rel.store] || []).filter(i => i[rel.field] === id);
     // rel.filter isn't part of EntityConfig['getChildren']'s current typedef — like
     // the 'assign-type'/'assign-id' field-type check in saveEntityForm(), no current
@@ -414,6 +451,7 @@ export async function deleteItem(type: EntityType, id: string, name: string): Pr
 
 export async function cascadeDeleteItem(type: EntityType, id: string, deleted?: Set<string>): Promise<void> {
   for (const rel of _getChildren(type)) {
+    if (rel.linkOnly) continue;  // never owned: unlinked by scrubReferencesTo, not deleted
     let children = (state.cache[rel.store] || []).filter(i => i[rel.field] === id);
     const relFilter = (rel as any).filter;
     if (relFilter) children = children.filter(relFilter);

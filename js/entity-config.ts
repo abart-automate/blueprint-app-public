@@ -58,6 +58,7 @@ export interface AssetChildLookup {
   slots?: Array<{
     cardType?: string;
     powerBus?: Array<{ type?: string, refId?: string }>;
+    networkId?: string;  // legacy, pre-networkPorts card link (see assetUsesNetwork)
     networkPorts?: Array<{ networkId?: string }>;
   }>;
 }
@@ -80,7 +81,13 @@ export interface EntityConfig {
   itemTables?: ItemTableDef[];
   fields: readonly FieldDef[];
   getSubtitle: (item: any, refs?: any) => string;
-  getChildren: { label: string, store: EntityType, field: string, countFn?: (all: AssetChildLookup[], id: string) => number }[];
+  getChildren: {
+    label: string, store: EntityType, field: string,
+    countFn?: (all: AssetChildLookup[], id: string) => number,
+    // Children are only linked to the parent, not owned by it: deleting the
+    // parent unlinks them and never offers to delete them (networks).
+    linkOnly?: boolean,
+  }[];
   protocolFields?: Record<string, readonly FieldDef[]>;
   networkTypeFields?: Record<string, readonly FieldDef[]>;
   cardTypeFields?: Record<string, readonly FieldDef[]>;
@@ -170,6 +177,38 @@ export const CARD_TYPE_TERMINAL_TYPES = new Set(['Analog', 'Digital', 'Specialty
 // field. Extend this set — not scattered per-file class checks — to add the UI to
 // another asset class.
 export const ASSET_CLASS_NETWORK_PORTS = new Set(['Field Device', 'HMI']);
+
+// The pre-Network-Ports single-connection fields that networkPorts[] replaced.
+// One list each, shared by the startup migration (network-migration.ts) and every
+// save path that clears them, so the two can't drift apart.
+export const LEGACY_ASSET_NETWORK_KEYS = ['networkId', 'ipAddress', 'subnetMask', 'gateway', 'nodeAddress'] as const;
+// PLC cards also stored a card-level protocol alongside the address.
+export const LEGACY_SLOT_NETWORK_KEYS  = [...LEGACY_ASSET_NETWORK_KEYS, 'protocol'] as const;
+
+/**
+ * True when an asset connects to the network `id` by any route: a legacy scalar
+ * networkId, a switch VLAN, a network port, or a network port on one of a PLC's
+ * Controller/Communication cards (including a card's legacy scalar networkId).
+ * The single definition of "on this network", shared by the network list card's
+ * count and the delete dialog, so the two always agree with each other.
+ */
+/**
+ * True when "+ Add <child>" on a parent page links the child through a network
+ * port rather than by setting `parentField` (assets added from a network page).
+ * Shared by the picker, the new-asset form preset and the picker's save (NET-04).
+ */
+export function linksViaNetworkPort(childType: string, parentField: string): boolean {
+  return childType === 'assets' && parentField === 'networkId';
+}
+
+export function assetUsesNetwork(a: AssetChildLookup, id: string): boolean {
+  if (a.networkId === id) return true;
+  if (a.switchNetworks?.some(sn => sn.networkId === id)) return true;
+  if (a.networkPorts?.some(p => p.networkId === id)) return true;
+  return a.assetClass === 'PLC' && !!a.slots?.some(s =>
+    !!s.cardType && CARD_TYPE_NET_TYPES.has(s.cardType)
+    && (s.networkId === id || !!s.networkPorts?.some(p => p.networkId === id)));
+}
 
 /* ---- ICON SVG CONSTANTS ---- */
 export const ICON_RM      = `<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
@@ -348,7 +387,10 @@ export const ENTITY: Record<EntityType, EntityConfig> = {
     },
     getChildren: [
       { label: 'Assets', store: 'assets', field: 'networkId',
-        countFn: (all, id) => all.filter(a => a.networkId === id || a.switchNetworks?.some(sn => sn.networkId === id) || a.networkPorts?.some(p => p.networkId === id) || (a.assetClass === 'PLC' && a.slots?.some(s => !!s.cardType && CARD_TYPE_NET_TYPES.has(s.cardType) && s.networkPorts?.some(p => p.networkId === id)))).length },
+        // A network doesn't own its devices: deleting it disconnects them,
+        // never offers to delete them (see linkOnly in deleteItem).
+        linkOnly: true,
+        countFn: (all, id) => all.filter(a => assetUsesNetwork(a, id)).length },
     ],
   },
 

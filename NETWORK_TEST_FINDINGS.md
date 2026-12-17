@@ -2,36 +2,40 @@
 
 Tested 2026-12-16 on branch `test/network-feature`. Covers Network records, network ports (HMI, Field Device, PLC card), switch VLANs and ports, the network page, deleting a network, Excel export/import, and the screens for all of these on 9 phone, tablet and desktop sizes.
 
-Every finding below is reproduced by a test. Each test asserts the *correct* behaviour and is marked as an expected failure (`test.fail` / `it.fails`), so the suites stay green. When a defect is fixed, its test reports "expected to fail, but passed": remove the mark then. To see the real errors, run with `SHOW_DEFECTS=1`.
+Every finding below is reproduced by a test. Fixed findings keep their test as an ordinary regression test, and their section starts with a **Fixed** note. Each test asserts the *correct* behaviour and is marked as an expected failure (`test.fail` / `it.fails`), so the suites stay green. When a defect is fixed, its test reports "expected to fail, but passed": remove the mark then. To see the real errors, run with `SHOW_DEFECTS=1`.
 
 **Severity:** data loss · blocks the user · annoyance · cosmetic.
 
 ## Summary
 
-| ID | Finding | Category | Severity |
-|---|---|---|---|
-| NET-01 | Editing an old-style HMI or Field Device deletes its network link | Programming | Data loss |
-| NET-05 | Deleting a network can delete the devices on it | Programming, ease of use | Data loss |
-| NET-07 | Excel export → import loses network settings and switch wiring | Programming | Data loss |
-| NET-14 | Old-style PLC cards: link invisible, lost on edit, not counted | Programming | Data loss |
-| NET-02 | Quick Add can't create a Serial network | Programming, UI | Blocks the user |
-| NET-03 | Changing a network's type on its page doesn't show the new type's fields | Programming, UI | Blocks the user |
-| NET-04 | "+ Add Assets" on a network page creates a hidden old-style link | Programming, ease of use | Annoyance |
-| NET-06 | Switch VLAN changes leave ports and devices on the wrong network | Programming | Annoyance |
-| NET-08 | Changing a network's type keeps the old type's settings | Programming | Annoyance |
-| NET-09 | Weak IP address checks | Programming | Annoyance |
-| NET-10 | Two tabs adding a port produce duplicate port numbers | Programming | Annoyance |
-| NET-15 | Switch ports: duplicate names, same device on several ports | Programming, ease of use | Annoyance |
-| NET-11 | Unlabelled controls and small touch targets in the network tables | UI, accessibility | Annoyance |
-| NET-13 | The IP-range prefix looks like a typed value but isn't saved | UI, ease of use | Annoyance |
-| NET-16 | On landscape phones, tapping a PLC card's header hits its reorder buttons | UI | Annoyance |
-| NET-17 | Device names and classes heavily truncated on the network page (landscape phones) | UI | Cosmetic |
+| ID | Finding | Category | Severity | Status |
+|---|---|---|---|---|
+| NET-01 | Editing an old-style HMI or Field Device deletes its network link | Programming | Data loss | Fixed |
+| NET-05 | Deleting a network can delete the devices on it | Programming, ease of use | Data loss | Fixed |
+| NET-07 | Excel export → import loses network settings and switch wiring | Programming | Data loss | Open |
+| NET-14 | Old-style PLC cards: link invisible, lost on edit, not counted | Programming | Data loss | Fixed |
+| NET-02 | Quick Add can't create a Serial network | Programming, UI | Blocks the user | Fixed |
+| NET-03 | Changing a network's type on its page doesn't show the new type's fields | Programming, UI | Blocks the user | Fixed |
+| NET-04 | "+ Add Assets" on a network page creates a hidden old-style link | Programming, ease of use | Annoyance | Fixed |
+| NET-06 | Switch VLAN changes leave ports and devices on the wrong network | Programming | Annoyance | Open |
+| NET-08 | Changing a network's type keeps the old type's settings | Programming | Annoyance | Partly fixed |
+| NET-09 | Weak IP address checks | Programming | Annoyance | Open |
+| NET-10 | Two tabs adding a port produce duplicate port numbers | Programming | Annoyance | Open |
+| NET-15 | Switch ports: duplicate names, same device on several ports | Programming, ease of use | Annoyance | Open |
+| NET-11 | Unlabelled controls and small touch targets in the network tables | UI, accessibility | Annoyance | Open |
+| NET-13 | The IP-range prefix looks like a typed value but isn't saved | UI, ease of use | Annoyance | Open |
+| NET-16 | On landscape phones, tapping a PLC card's header hits its reorder buttons | UI | Annoyance | Open |
+| NET-17 | Device names and classes heavily truncated on the network page (landscape phones) | UI | Cosmetic | Open |
+| NET-18 | A network used as a switch VLAN could be changed away from Ethernet | Programming | Annoyance | Fixed |
+| NET-19 | "Create New" from an assign picker opened a blank form on phones and tablets | Programming, UI | Blocks the user | Fixed |
 
 ---
 
 ## Data loss
 
 ### NET-01: Editing an old-style HMI or Field Device deletes its network link
+**Fixed:** [js/network-migration.ts](js/network-migration.ts) moves old-style links into `networkPorts` at startup, and again when a record is opened (for records imported after startup), so the editor and the stored record always agree.
+
 Records saved before network ports existed hold one `networkId` + `ipAddress` on the asset. The detail panel shows them as "Port 1", but the first autosave merges against the stored record, which has no `networkPorts`. The table looks unchanged, so the merge keeps the stored (empty) table, and `buildDetailItem` deletes the old fields anyway.
 
 **Repro:** open an old-style HMI and change its Manufacturer. The network link and IP are gone. If you edit its IP instead, the save works but a false "Network Ports also changed in another tab" warning appears.
@@ -39,6 +43,8 @@ Records saved before network ports existed hold one `networkId` + `ipAddress` on
 **Fix:** take the merge baseline from the *stored* shape (`item.networkPorts || []`), or migrate the legacy fields into `networkPorts` on load before the baseline is taken ([js/renderers/detail.ts:456](js/renderers/detail.ts#L456)).
 
 ### NET-05: Deleting a network can delete the devices on it
+**Fixed:** networks are marked `linkOnly`. Deleting one shows a single dialog that says how many devices will be disconnected, not deleted (counted the same way as the list card, by `assetUsesNetwork` in [js/entity-config.ts](js/entity-config.ts)), and never cascades.
+
 The delete flow counts "children" by the old scalar `networkId` only ([js/operations.ts:370](js/operations.ts#L370)). If any device still has an old-style link, a second dialog asks "Delete associated items? … has 1 assets. Delete them too?", with **Delete** in the same place as the first dialog's Delete. Tapping Delete twice deletes those devices. The count is also wrong: on the test plant it says 1 of the 5 connected devices.
 
 **Tests:** [e2e/network.spec.ts:390](e2e/network.spec.ts#L390) (count), [:398](e2e/network.spec.ts#L398) (second dialog appears), [:406](e2e/network.spec.ts#L406) (Delete twice deletes the HMI)
@@ -53,6 +59,8 @@ The delete flow counts "children" by the old scalar `networkId` only ([js/operat
 **Fix:** label columns per field key, not per first item (a fixed label for each protocol field). Add the address columns to Switch Networks and a Slot column to Switch Ports, on both export and import.
 
 ### NET-14: Old-style PLC cards: link invisible, lost on edit, not counted
+**Fixed:** the same migration as NET-01 upgrades card links. The list card's count uses `assetUsesNetwork`, which also reads a card's old-style link.
+
 A Communication or Controller card with a scalar `networkId` (pre-ports shape):
 - shows **no ports** on its card page, because cards don't get the synthesised "Port 1" that assets get;
 - **loses the link** on any edit, because `buildSlotDetailItem` deletes `networkId` and `nodeAddress` ([js/renderers/detail.ts:1337](js/renderers/detail.ts#L1337));
@@ -66,11 +74,15 @@ A Communication or Controller card with a scalar `networkId` (pre-ports shape):
 ## Blocks the user
 
 ### NET-02: Quick Add can't create a Serial network
+**Fixed:** Quick Add now shows any required field the chosen type adds (Protocol for Serial) and saves it. The fields come from `getEffectiveFields`, so a required field added to any type later appears without more code ([js/renderers/quick-add.ts](js/renderers/quick-add.ts), `syncRequiredFields`).
+
 Serial requires Protocol, but Quick Add shows only Name, Type and Description. Save shows "Protocol is required", with no Protocol field to fill. Since networks have no full form, Quick Add is the only way to create one.
 **Test:** [e2e/network.spec.ts:55](e2e/network.spec.ts#L55) · Screenshot: `network-quick-add-serial.png`
 **Fix:** render the chosen type's required fields in Quick Add, or don't require Protocol at creation.
 
 ### NET-03: Changing a network's type on its page doesn't show the new type's fields
+**Fixed:** changing Network Type re-renders the page at once, keeping unsaved edits pending, and opens the section holding the new type's fields (`rerenderKeepingEdits` in [js/renderers/detail.ts](js/renderers/detail.ts)). Serial's Protocol appears and the change saves once it's filled.
+
 The detail panel doesn't re-render when Network Type changes, so the new type's fields (e.g. DH+ Channel) appear only after reopening. Changing to **Serial** never saves: Protocol is required but not on screen, and leaving shows "Fix Before Leaving". The only way out is "Discard this edit".
 **Tests:** [e2e/network.spec.ts:70](e2e/network.spec.ts#L70), [:77](e2e/network.spec.ts#L77)
 **Fix:** re-render the field list on a `networkType` change, as the sheet form already does ([js/renderers/form.ts:284](js/renderers/form.ts#L284)).
@@ -80,6 +92,8 @@ The detail panel doesn't re-render when Network Type changes, so the new type's 
 ## Annoyances
 
 ### NET-04: "+ Add Assets" on a network page creates a hidden old-style link
+**Fixed:** the picker offers HMIs and Field Devices not yet on the network, and picking one adds a network port. "Create New" starts the form with a port on the network instead of the hidden scalar (`linksViaNetworkPort` in [js/entity-config.ts](js/entity-config.ts)). Fixing this exposed NET-19.
+
 - **Existing devices are never offered.** The picker lists only assets that have an empty `networkId` key ([js/app.ts:421](js/app.ts#L421)), which current records never have, so the button always goes straight to "Add Asset".
 - **The network is invisible on the form.** The new device's Network Ports table is empty.
 - **The saved record uses the old shape.** It gets the scalar `networkId` and no port ([js/operations.ts:330](js/operations.ts#L330)), which then triggers NET-01 and NET-05.
@@ -96,6 +110,8 @@ The detail panel doesn't re-render when Network Type changes, so the new type's 
 **Fix:** on a VLAN change, move or clear the matching ports and re-check their devices. On a subtype change, enforce the limit by asking which VLANs to keep.
 
 ### NET-08: Changing a network's type keeps the old type's settings
+**Partly fixed:** saving drops the old type's settings (`dropOtherTypeFields` in [js/utils.ts](js/utils.ts)). Still open: ports on the network keep their now-hidden addresses, which still count in the duplicate-IP check.
+
 An Ethernet network changed to ControlNet still stores `ipRange`, `gateway` and `vlanId`, which are exported and never shown again. Ports on it keep their (now hidden) IPs, which still count in the duplicate-IP check.
 **Test:** [e2e/network.spec.ts:84](e2e/network.spec.ts#L84)
 **Fix:** drop fields that don't belong to the new type. Warn when ports have addresses the new type doesn't use.
@@ -145,6 +161,16 @@ Picking an Ethernet network that has an IP range puts `198.51.100.` *into* the I
 ### NET-16: On landscape phones, tapping a PLC card's header hits its reorder buttons
 In the tablet layout on landscape phones, the middle of a card's header row is covered by the move up / move down / duplicate buttons. A tap meant to open the card moves it instead: nothing happens on the first card, but any other card gets moved. Seen with a probe on iPhone 15 and iPhone SE landscape (Android landscape was fine). Not pinned by a test: the UI test opens cards by their name line and has a comment pointing here. Screenshot: `network-plc-card-list.png`.
 **Fix:** move the action buttons to a row of their own on narrow layouts, or make the card name the tap target.
+
+### NET-18: A network used as a switch VLAN could be changed away from Ethernet
+Found while fixing NET-08: the new integrity check flagged it. Changing a VLAN network to ControlNet left the switch with a VLAN on a non-Ethernet network.
+**Fixed:** the change is refused with "VLANs must be Ethernet, and <switch> uses this network as a VLAN. Remove it there first." (`validateNetworkVlanUse` in [js/operations.ts](js/operations.ts), used by both the form and the detail panel.)
+**Test:** e2e/network.spec.ts, "a network a switch uses as a VLAN can't be changed away from Ethernet"
+
+### NET-19: "Create New" from an assign picker opened a blank form on phones and tablets
+Found while fixing NET-04. "Create New" closes the picker and opens the form, but the picker's close timer (300 ms) then hid the sheet and emptied it. This affected every "+ Add …" picker, not only networks.
+**Fixed:** the close timer does nothing if a form has opened meanwhile ([js/app.ts](js/app.ts), `closeSheet`).
+**Test:** e2e/network.spec.ts, "+ Add Assets" … "connects the new device through a network port" (fails on tablet and mobile without the fix)
 
 ---
 
