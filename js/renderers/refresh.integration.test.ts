@@ -84,3 +84,25 @@ describe('detail sections keep their open/closed state', () => {
     expect(isOpen('child:panels')).toBe(true);
   });
 });
+
+describe('detail re-render keeps the user\'s place', () => {
+  it('the focused text field keeps focus and caret across a re-render of the same record', async () => {
+    await openInPanel('areas', AREA);
+    const input = el().detail.querySelector<HTMLInputElement>('[data-edit-field="name"]')!;
+    input.focus();
+    input.setSelectionRange(3, 5);
+
+    await renderDetail();
+    const after = el().detail.querySelector<HTMLInputElement>('[data-edit-field="name"]')!;
+    expect(after).not.toBe(input);            // really re-rendered
+    expect(document.activeElement).toBe(after);
+    expect([after.selectionStart, after.selectionEnd]).toEqual([3, 5]);
+  });
+
+  it('a different record does not take over the previous record\'s focus', async () => {
+    await openInPanel('areas', AREA);
+    el().detail.querySelector<HTMLInputElement>('[data-edit-field="name"]')!.focus();
+    await openInPanel('areas', 'area-r-2');
+    expect(document.activeElement?.closest('#detail-panel')).toBeNull();
+  });
+});

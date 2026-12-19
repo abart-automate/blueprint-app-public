@@ -77,7 +77,98 @@ export function wireCollapsibles(container: Element): void {
   });
 }
 
-/** Test hook: forget every remembered section choice. */
+/* ---- Detail panel: scroll and focus ---- */
+
+/** The record the detail panel's DOM currently shows (null once closed). */
+let _renderedDetailKey: string | null = null;
+
+export type DetailView = {
+  recordKey: string,
+  scrollTop: number,
+  /** data-edit-field of the focused control, and its caret. */
+  focusKey: string | null,
+  selStart: number | null,
+  selEnd: number | null,
+};
+
+const detailScrollEl = (panel: Element) => panel.querySelector<HTMLElement>('.det-panel-scroll');
+
+/**
+ * What the user sees in the detail panel right now, or null when the panel
+ * shows nothing or a different record than the one about to render.
+ */
+export function captureDetailView(panel: Element): DetailView | null {
+  if (!_renderedDetailKey || _renderedDetailKey !== detailRecordKey()) return null;
+  const active = document.activeElement as HTMLInputElement | null;
+  const focused = active && panel.contains(active) ? active.dataset?.editField ?? null : null;
+  let selStart: number | null = null;
+  let selEnd: number | null = null;
+  try { selStart = focused ? active!.selectionStart : null; selEnd = focused ? active!.selectionEnd : null; } catch { /* <select> has no caret */ }
+  return { recordKey: _renderedDetailKey, scrollTop: detailScrollEl(panel)?.scrollTop ?? 0, focusKey: focused, selStart, selEnd };
+}
+
+/** Scroll position of the detail panel as it is now (0 if nothing is shown). */
+export function detailScrollTop(panel: Element): number {
+  return detailScrollEl(panel)?.scrollTop ?? 0;
+}
+
+/** Call after every detail render: the panel now shows the open record. */
+export function markDetailRendered(): void {
+  _renderedDetailKey = detailRecordKey();
+}
+
+/** Call when the detail panel is emptied, so the next open starts at the top. */
+export function forgetRenderedDetail(): void {
+  _renderedDetailKey = null;
+}
+
+/** Puts scroll, focus and caret back after a re-render of the same record. */
+export function restoreDetailView(panel: Element, view: DetailView | null, scrollTop: number): void {
+  const scrollEl = detailScrollEl(panel);
+  if (scrollEl) scrollEl.scrollTop = scrollTop;
+  if (!view?.focusKey || view.recordKey !== detailRecordKey()) return;
+  const control = panel.querySelector<HTMLInputElement>(`[data-edit-field="${CSS.escape(view.focusKey)}"]`);
+  if (!control) return;
+  control.focus({ preventScroll: true });
+  if (view.selStart !== null && typeof control.setSelectionRange === 'function') {
+    try { control.setSelectionRange(view.selStart, view.selEnd ?? view.selStart); } catch { /* not a text control */ }
+  }
+}
+
+/* ---- List pages: scroll, search, filter chip ---- */
+
+export type ListView = { page: string, scrollTop: number, search: string, chip: string };
+
+/** The page #app-main currently shows (null before the first render). */
+let _renderedPage: string | null = null;
+
+/**
+ * What the user arranged on the current list page, or null when the page
+ * about to render is a different one (a navigation starts fresh).
+ */
+export function captureListView(main: HTMLElement): ListView | null {
+  if (_renderedPage !== state.page) return null;
+  return {
+    page: state.page,
+    scrollTop: main.scrollTop,
+    search: main.querySelector<HTMLInputElement>('#list-search')?.value ?? '',
+    chip: main.querySelector<HTMLElement>('#filter-chips .chip.active')?.dataset.val ?? 'all',
+  };
+}
+
+/** Call after every page render: #app-main now shows state.page. */
+export function markPageRendered(): void {
+  _renderedPage = state.page;
+}
+
+/** The next page render starts fresh (a nav tap, even on the current page). */
+export function forgetRenderedPage(): void {
+  _renderedPage = null;
+}
+
+/** Test hook: forget every remembered section choice and rendered view. */
 export function _resetViewState(): void {
   _expanded.clear();
+  _renderedDetailKey = null;
+  _renderedPage = null;
 }

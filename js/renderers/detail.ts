@@ -13,7 +13,7 @@ import { IO_SIGNAL_OPTS, IO_WIRING_OPTS, renderItemTableDetail, renderMediaGalle
 import { cascadePanelAreaToAssets, deleteItem, duplicateItem, validateNetworkRules, validateRequiredFields, validateSlotUniqueIp, validateUniqueIp, validateUniqueName } from '../operations.js';
 import { downloadEntityMediaToDevice } from '../export.js';
 import { upgradeLegacyNetworkLinks } from '../network-migration.js';
-import { isSectionExpanded, setSectionExpanded, wireCollapsibles } from '../view-state.js';
+import { captureDetailView, isSectionExpanded, markDetailRendered, restoreDetailView, setSectionExpanded, wireCollapsibles } from '../view-state.js';
 import { cardHTML, cardThumbHtml, closeDetail, openAssignOrCreate, openDetail, openSheet, openSlotDetail, openSlotForm, refreshHistoryUi } from '../app.js';
 /* ============================================================
    DETAIL VIEW RENDERERS
@@ -25,8 +25,14 @@ import { cardHTML, cardThumbHtml, closeDetail, openAssignOrCreate, openDetail, o
    bottom-sheet form; see B2/B3 of the autosave plan)
    ============================================================ */
 
-// preserveScroll: re-renders in place after a slot edit; saves/restores scroll to avoid jump.
-export async function renderDetail({ preserveScroll = false }: { preserveScroll?: boolean } = {}): Promise<void> {
+/**
+ * Renders the open record (state.detailType/detailId) into the detail panel.
+ * Re-rendering the record already shown keeps the user's place: scroll,
+ * focused field and caret (open sections are kept by buildCollapsibleCard).
+ * A different record starts at the top, unless `scrollTop` says where (Back
+ * returning to the record it left).
+ */
+export async function renderDetail({ scrollTop }: { scrollTop?: number } = {}): Promise<void> {
   // The rows a slot drag is moving are about to be replaced: drop its ghost now.
   cancelSlotDrag();
   // Never let a re-render silently drop a valid edit: save whatever is pending
@@ -38,11 +44,11 @@ export async function renderDetail({ preserveScroll = false }: { preserveScroll?
   await flushPendingAutosave();
   const { detailType: type, detailId: id } = state;
   if (!type || !id) return;
-  // Scroll lives on the inner .det-panel-scroll container, not el.detail itself.
-  const scrollEl   = el.detail.querySelector('.det-panel-scroll');
-  const savedScroll = preserveScroll ? (scrollEl?.scrollTop ?? 0) : 0;
-  if (type === FORM_TYPE.PLC_SLOT) return renderSlotDetail(savedScroll);
-  return renderEntityDetail(savedScroll);
+  const view = captureDetailView(el.detail); // null unless this record is already shown
+  const savedScroll = scrollTop ?? view?.scrollTop ?? 0;
+  if (type === FORM_TYPE.PLC_SLOT) await renderSlotDetail(savedScroll);
+  else await renderEntityDetail(savedScroll);
+  restoreDetailView(el.detail, view, savedScroll);
 }
 
 export async function renderSlotDetail(savedScroll: number): Promise<void> {
@@ -293,6 +299,7 @@ export async function renderSlotDetail(savedScroll: number): Promise<void> {
   // Scroll is on the inner .det-panel-scroll, not el.detail itself.
   const scrollEl = el.detail.querySelector('.det-panel-scroll');
   if (scrollEl) scrollEl.scrollTop = savedScroll;
+  markDetailRendered();
 }
 
 /**
@@ -1032,6 +1039,7 @@ export async function renderEntityDetail(savedScroll: number, carried?: Record<s
   // Scroll is on the inner .det-panel-scroll, not el.detail itself.
   const scrollEl = el.detail.querySelector('.det-panel-scroll');
   if (scrollEl) scrollEl.scrollTop = savedScroll;
+  markDetailRendered();
 
   // Edits carried across a re-render are still unsaved: queue them again.
   if (carried && Object.keys(carried).length) {
@@ -1264,8 +1272,10 @@ const FIELD_SET_KEYS = new Set(['networkType']);
 async function rerenderKeepingEdits(): Promise<void> {
   const carried = { ...state.detailChanges };
   await detailWritesIdle();   // an earlier tick may still be writing this record
-  const scrollEl = el.detail.querySelector('.det-panel-scroll');
-  await renderEntityDetail(scrollEl?.scrollTop ?? 0, carried);
+  const view = captureDetailView(el.detail);
+  const scrollTop = view?.scrollTop ?? 0;
+  await renderEntityDetail(scrollTop, carried);
+  restoreDetailView(el.detail, view, scrollTop);
 }
 
 /**
@@ -1660,7 +1670,7 @@ async function mutateRackSlots(rackId: string, mutate: (slots: any[]) => any[] |
     showToast('Failed to update slots', 'error');
     console.error('[mutateRackSlots]', err);
   }
-  if (render) await renderDetail({ preserveScroll: true });
+  if (render) await renderDetail();
   return ok;
 }
 
@@ -1733,7 +1743,7 @@ function moveSlotRow(rackId: string, from: number, to: number): void {
       _unsavedSlotMoves.length = 0;
       _slotMoveFailed = false;
     } else {
-      await renderDetail({ preserveScroll: true });
+      await renderDetail();
     }
   });
 }

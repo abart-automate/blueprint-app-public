@@ -13,6 +13,8 @@ import { enqueueDetailWrite, flushOrBlockPendingAutosave, flushPendingAutosave, 
 import { cascadePanelAreaToAssets, clearAllData, deleteItem, importData, showExportOptions } from './operations.js';
 import { restorePhotosFromBackup } from './media-restore.js';
 import { renderPartsLibraryPage } from './parts-library.js';
+import type { ListView } from './view-state.js';
+import { captureListView, detailScrollTop, forgetRenderedDetail, forgetRenderedPage, markPageRendered } from './view-state.js';
 /* ============================================================
    MAIN PAGE CONTROLLER
    Renders home, checklist, and list pages; manages detail panel
@@ -78,6 +80,7 @@ export function _closeDetailImmediate(): void {
   // before the layout branch — ensures desktop (immediate innerHTML = '') and mobile
   // (innerHTML = '' fires 300ms later in setTimeout) both operate on the live DOM.
   revokeBlobUrlsInContainer(el.detail);
+  forgetRenderedDetail(); // the next open starts at the top
   // Release all tracked blob URLs now that the detail panel is gone.
   // (Form-specific URLs are handled by revokeFormMediaUrls in closeSheet.)
   revokeAllMediaUrls();
@@ -240,7 +243,7 @@ export async function openDetail(type: EntityType, id: string): Promise<void> {
        the user chooses to fix it) — resetting the edit state below used to
        silently cancel an edit made within the autosave debounce. */
     if (!(await flushOrBlockPendingAutosave())) return;
-    state.detailStack.push({ type: state.detailType, id: state.detailId });
+    state.detailStack.push({ type: state.detailType, id: state.detailId, scrollTop: detailScrollTop(el.detail) });
     /* Reset edit state when drilling into a child so the parent's changes
        don't linger and trigger a false unsaved-changes prompt on the way back. */
     _clearDetailEditState();
@@ -275,15 +278,7 @@ export async function closeDetail(): Promise<void> {
   const proceed = await flushOrBlockPendingAutosave();
   if (!proceed) return; // Invalid edit, user chose "Fix it" — stay on the current detail
 
-  if (state.detailStack.length > 0) {
-    const prev = state.detailStack.pop() as { type: FormType | null, id: string | null, slotNumber?: number | null };
-    state.detailType       = prev.type;
-    state.detailId         = prev.id;
-    state.detailSlotNumber = prev.slotNumber ?? null;
-    renderDetail();
-    syncHeader();
-    return;
-  }
+  if (await _showPreviousDetail()) return;
 
   _closeDetailImmediate();
   // Re-render the list so any autosaved edits (e.g. % complete changes) are immediately
@@ -291,6 +286,33 @@ export async function closeDetail(): Promise<void> {
   // so renderPage() repaints the list without needing a round-trip to IndexedDB first
   // (renderList() does call loadCache(), but from a hot in-memory store).
   await renderPage();
+}
+
+/**
+ * Shows the record Back returns to, scrolled where the user left it.
+ * Resolves false (showing nothing) when the stack is empty.
+ */
+async function _showPreviousDetail(): Promise<boolean> {
+  const prev = state.detailStack.pop();
+  if (!prev) return false;
+  state.detailType       = prev.type;
+  state.detailId         = prev.id;
+  state.detailSlotNumber = prev.slotNumber ?? null;
+  await renderDetail({ scrollTop: prev.scrollTop });
+  syncHeader();
+  return true;
+}
+
+/**
+ * After a delete: if the open detail record (or a record Back would return
+ * to) was deleted, step back to the nearest surviving one, or close the
+ * panel. A panel showing a record that still exists is left open — deleting
+ * a child card from its parent's panel used to close the parent.
+ */
+export async function leaveDeletedDetail(deleted: Set<string>): Promise<void> {
+  state.detailStack = state.detailStack.filter(e => !e.id || !deleted.has(e.id));
+  if (!state.detailType || !deleted.has(state.detailId as string)) return;
+  if (!(await _showPreviousDetail())) _closeDetailImmediate();
 }
 
 /* ============================================================
@@ -417,7 +439,7 @@ export async function openSlotDetail(rackId: string, slotNumber: number): Promis
   if (wasOpen) {
     // Same as openDetail(): save (or block on) the rack's pending edit first.
     if (!(await flushOrBlockPendingAutosave())) return;
-    state.detailStack.push({ type: state.detailType, id: state.detailId, slotNumber: state.detailSlotNumber });
+    state.detailStack.push({ type: state.detailType, id: state.detailId, slotNumber: state.detailSlotNumber, scrollTop: detailScrollTop(el.detail) });
     _clearDetailEditState(); // reset all edit state when drilling into a slot
   }
   state.detailType       = FORM_TYPE.PLC_SLOT;
@@ -526,6 +548,7 @@ export async function navigate(page: string): Promise<void> {
   }
   if (state.formType) closeSheet();
   state.page = page;
+  forgetRenderedPage(); // a nav tap starts the page fresh, even the current one
   window.location.hash = page;
   syncHeader();
   document.querySelectorAll('.nav-btn').forEach(b => {
@@ -700,8 +723,7 @@ export async function undoHistoryEntry(idx: number): Promise<void> {
     showToast('That record no longer exists — removed from history', 'error');
     return;
   }
-  if (state.detailType) await renderDetail({ preserveScroll: true });
-  await renderPage();
+  await refreshViews();
   showToast('Change undone', 'success');
 }
 
@@ -709,9 +731,10 @@ export async function undoHistoryEntry(idx: number): Promise<void> {
    PAGE RENDERING
    ============================================================ */
 
-export const PAGE_RENDERERS = {
+/** Page renderers; list pages take the view to restore (search, filter chip, scroll). */
+export const PAGE_RENDERERS: Record<string, (view: ListView | null) => Promise<void>> = {
   home:           () => renderHome(),
-  areas:          () => renderAreasList(),
+  areas:          view => renderAreasList(view),
   checklist:      () => renderChecklist(),
   'parts-library': () => renderPartsLibraryPage(),
 };
@@ -730,17 +753,47 @@ export function renderPage(): Promise<void> {
   const seq = ++_renderSeq;
   const run = _renderTail.then(async () => {
     if (seq !== _renderSeq) return; // superseded by a newer request
-    // Revoke any blob URLs from the outgoing page's card list before replacing el.main.
-    // hydrateMediaThumbs() creates untracked URLs invisible to revokeAllMediaUrls(); they must
-    // be explicitly revoked here on every page navigation to prevent accumulation toward the
-    // per-page blob URL cap.
-    revokeBlobUrlsInContainer(el.main);
-    el.main.innerHTML = '<div class="spinner"></div>';
-    const renderer = (PAGE_RENDERERS as Record<string, () => Promise<void>>)[state.page]
-      || (() => renderList(state.page as EntityType));
-    await renderer();
+    // Refreshing the page already shown keeps the user's place (search,
+    // filter chip, scroll) and leaves the old content up until the new is
+    // ready. A different page starts fresh behind a spinner, so the old page
+    // never shows under the new page's title.
+    const view = captureListView(el.main);
+    const outgoing = [...el.main.childNodes];
+    if (!view) {
+      el.main.innerHTML = '<div class="spinner"></div>';
+      el.main.scrollTop = 0;
+    }
+    const renderer = PAGE_RENDERERS[state.page]
+      || ((v: ListView | null) => renderList(state.page as EntityType, { view: v }));
+    await renderer(view);
+    // Revoke the outgoing page's blob URLs (hydrateMediaThumbs() creates untracked
+    // ones invisible to revokeAllMediaUrls()) now that it is off screen; otherwise
+    // they accumulate toward the per-page blob URL cap.
+    const gone = document.createElement('div');
+    for (const node of outgoing) if (!node.isConnected) gone.appendChild(node);
+    revokeBlobUrlsInContainer(gone);
+    if (view) el.main.scrollTop = view.scrollTop;
+    markPageRendered();
   });
   _renderTail = run.catch(err => console.error('[renderPage]', err));
+  return run;
+}
+
+let _refreshTail: Promise<void> = Promise.resolve();
+
+/**
+ * The one way to bring the screen up to date after data changed: reloads
+ * what changed into the cache, then re-renders the current page and the open
+ * detail record in place (each keeps the user's place — see renderPage and
+ * renderDetail). Calls run one at a time, in order.
+ */
+export function refreshViews(): Promise<void> {
+  const run = _refreshTail.then(async () => {
+    await refreshAll();
+    await renderPage();
+    if (state.detailType) await renderDetail();
+  });
+  _refreshTail = run.catch(err => console.error('[refreshViews]', err));
   return run;
 }
 
@@ -1137,7 +1190,7 @@ export function openPlantForm(): void {
 }
 
 /* ---- AREAS LIST ---- */
-export async function renderAreasList(): Promise<void> {
+export async function renderAreasList(view: ListView | null = null): Promise<void> {
   await refreshAll();
   // sortByName's { name?: string } param triggers TS's weak-type-detection against
   // DbRecord's index signature ("no properties in common") — see detail.js's identical fix.
@@ -1148,7 +1201,7 @@ export async function renderAreasList(): Promise<void> {
       <span class="search-icon">
         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
       </span>
-      <input id="list-search" class="search-input" type="search" placeholder="Search areas…">
+      <input id="list-search" class="search-input" type="search" placeholder="Search areas…" value="${esc(view?.search ?? '')}">
     </div>
     <div id="area-list" class="area-list"></div>
   `;
@@ -1233,7 +1286,7 @@ export function areaCardHTML(area: DbRecord, counts: { panels: number, power: nu
 /** Cards renderList builds per batch: the first batch at once, the rest on scroll. */
 const LIST_BATCH = 150;
 
-export async function renderList(type: EntityType, opts: { preFilter?: (item: DbRecord) => boolean, label?: string, plural?: string, chipField?: string } = {}): Promise<void> {
+export async function renderList(type: EntityType, opts: { preFilter?: (item: DbRecord) => boolean, label?: string, plural?: string, chipField?: string, view?: ListView | null } = {}): Promise<void> {
   await loadCache(['areas', 'panels', 'power', 'safety', 'networks', 'assets']);
   let items = state.cache[type] || [];
   if (opts.preFilter) items = items.filter(opts.preFilter);
@@ -1242,7 +1295,7 @@ export async function renderList(type: EntityType, opts: { preFilter?: (item: Db
   const cfgLabel   = opts.label  || cfg.label;
   const cfgPlural  = opts.plural || cfg.plural;
 
-  const parentFilter = buildParentFilterChips(type, items, opts.chipField);
+  const parentFilter = buildParentFilterChips(type, items, opts.chipField, opts.view?.chip);
 
   // Revoke card thumbnails from any previous list before replacing el.main content.
   // This covers direct calls (e.g., post-form-save paths) where renderPage() is not the entry.
@@ -1252,7 +1305,7 @@ export async function renderList(type: EntityType, opts: { preFilter?: (item: Db
       <span class="search-icon">
         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
       </span>
-      <input id="list-search" class="search-input" type="search" placeholder="Search ${cfgPlural.toLowerCase()}…">
+      <input id="list-search" class="search-input" type="search" placeholder="Search ${cfgPlural.toLowerCase()}…" value="${esc(opts.view?.search ?? '')}">
     </div>
     ${parentFilter.html}
     <div id="card-list" class="card-list"></div>
@@ -1261,7 +1314,7 @@ export async function renderList(type: EntityType, opts: { preFilter?: (item: Db
   parentFilter.bind(el.main);
 
   const list = el.main.querySelector('#card-list') as HTMLElement;
-  let activeParent = 'all';
+  let activeParent = parentFilter.active;
   let observer: IntersectionObserver | null = null;
 
   const render = () => {
@@ -1314,6 +1367,10 @@ export async function renderList(type: EntityType, opts: { preFilter?: (item: Db
     } else {
       while (rendered < shown.length) appendBatch();
     }
+    // Restoring a scroll position (an in-place refresh): build enough batches
+    // to reach it, or the scroll would stop short at the end of the first batch.
+    const want = opts.view?.scrollTop ?? 0;
+    while (rendered < shown.length && el.main.scrollHeight - el.main.clientHeight < want) appendBatch();
   };
 
   // One delegated listener covers every card, including later batches.
@@ -1460,7 +1517,12 @@ export function cardHTML(type: EntityType, item: DbRecord, { contextNetworkId }:
 /* ---- PARENT FILTER CHIPS ---- */
 // Returns { html, bind } where html is the chip row markup and bind(container)
 // wires click events. Split so the caller can inject html first, then call bind.
-export function buildParentFilterChips(type: EntityType, items: DbRecord[], chipFieldKey?: string): { html: string, bind: (container: Element) => void } {
+/**
+ * `active` pre-selects a chip (an in-place refresh keeping the user's filter);
+ * it falls back to "All" if that chip no longer exists. The returned `active`
+ * is the chip actually selected.
+ */
+export function buildParentFilterChips(type: EntityType, items: DbRecord[], chipFieldKey?: string, active: string = 'all'): { html: string, bind: (container: Element) => void, active: string } {
   const bindChips = (container: Element) => {
     const chips = container.querySelector('#filter-chips');
     if (!chips) return;
@@ -1471,6 +1533,21 @@ export function buildParentFilterChips(type: EntityType, items: DbRecord[], chip
       chip.classList.add('active');
       container.dispatchEvent(new CustomEvent('chip-change', { detail: chip.dataset.val }));
     });
+  };
+
+  const NO_CHIPS = { html: '', bind: () => {}, active: 'all' };
+  /** The chip row: "All" plus one chip per option, with `active` selected if it is still offered. */
+  const chipRow = (options: Array<{ val: string, label: string }>) => {
+    const selected = options.some(o => o.val === active) ? active : 'all';
+    const chip = (val: string, label: string) =>
+      `<button class="chip${val === selected ? ' active' : ''}" data-val="${esc(val)}">${esc(label)}</button>`;
+    const html = `
+      <div class="chips" id="filter-chips">
+        ${chip('all', 'All')}
+        ${options.map(o => chip(o.val, o.label)).join('')}
+      </div>
+    `;
+    return { html, bind: bindChips, active: selected };
   };
 
   const parentField = chipFieldKey
@@ -1484,19 +1561,15 @@ export function buildParentFilterChips(type: EntityType, items: DbRecord[], chip
     const refStore = (parentField as RefFieldDef).refStore;
     const parentIds = [...new Set(items.map(i => i[parentField.key]).filter(Boolean))];
     const hasUnassigned = items.some(i => !i[parentField.key]);
-    if (!parentIds.length && !hasUnassigned) return { html: '', bind: () => {} };
+    if (!parentIds.length && !hasUnassigned) return NO_CHIPS;
     // .filter(Boolean) narrows out undefined entries at runtime but TS can't infer that
     // from a plain truthiness check — cast back to the non-undefined element type.
     const parents = parentIds.map(id => state.refs[refStore]?.[id]).filter(Boolean) as DbRecord[];
-    if (!parents.length && !hasUnassigned) return { html: '', bind: () => {} };
-    const html = `
-      <div class="chips" id="filter-chips">
-        <button class="chip active" data-val="all">All</button>
-        ${parents.map(p => `<button class="chip" data-val="${p.id}">${esc(p.name)}</button>`).join('')}
-        ${hasUnassigned ? `<button class="chip" data-val="unassigned">Unassigned</button>` : ''}
-      </div>
-    `;
-    return { html, bind: bindChips };
+    if (!parents.length && !hasUnassigned) return NO_CHIPS;
+    return chipRow([
+      ...parents.map(p => ({ val: p.id as string, label: p.name as string })),
+      ...(hasUnassigned ? [{ val: 'unassigned', label: 'Unassigned' }] : []),
+    ]);
   }
 
   // enumFilterChip is declared only on EnumFieldDef, not the shared FieldDef union —
@@ -1504,17 +1577,11 @@ export function buildParentFilterChips(type: EntityType, items: DbRecord[], chip
   const enumField = ENTITY[type]?.fields.find(f => (f as any).enumFilterChip);
   if (enumField) {
     const values = [...new Set(items.map(i => i[enumField.key]).filter(Boolean))];
-    if (!values.length) return { html: '', bind: () => {} };
-    const html = `
-      <div class="chips" id="filter-chips">
-        <button class="chip active" data-val="all">All</button>
-        ${values.map(v => `<button class="chip" data-val="${esc(v)}">${esc(v)}</button>`).join('')}
-      </div>
-    `;
-    return { html, bind: bindChips };
+    if (!values.length) return NO_CHIPS;
+    return chipRow(values.map(v => ({ val: String(v), label: String(v) })));
   }
 
-  return { html: '', bind: () => {} };
+  return NO_CHIPS;
 }
 
 export function matchParentChip(type: EntityType, item: DbRecord, parentId: string, chipFieldKey?: string): boolean {

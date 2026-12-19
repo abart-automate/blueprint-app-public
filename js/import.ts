@@ -3,9 +3,9 @@ import type { EntityType } from './entity-config.js';
 
 import { getAll, getById, setSetting, upsert } from './db.js';
 import { ASSIGN_STORE_MAP, ENTITY } from './entity-config.js';
-import { confirm, refreshAll, showToast } from './state.js';
+import { confirm, showToast } from './state.js';
 import { errorMessage, renumberSlots } from './utils.js';
-import { renderPage } from './app.js';
+import { refreshViews } from './app.js';
 import { ADDRESS_COLUMNS, REF_FIELD_MAP, prettifyKey } from './export.js';
 // XLSX Import Module for Blueprint App
 // Merges data from an exported Excel file back into the database.
@@ -13,7 +13,7 @@ import { ADDRESS_COLUMNS, REF_FIELD_MAP, prettifyKey } from './export.js';
 //
 // Dependencies: XLSX library, export.js (REF_FIELD_MAP, ENTITY, prettifyKey,
 //               getFieldLabel, findFieldDef), db.js, app.js (el, confirm,
-//               refreshAll, renderPage, showToast, ASSIGN_STORE_MAP)
+//               refreshViews, showToast, ASSIGN_STORE_MAP)
 
 export type NameToIdMaps = Record<EntityType, Map<string, string>>;
 export type IdExistsSets = Record<EntityType, Set<string>>;
@@ -83,8 +83,7 @@ export async function processXlsxImport(file: File): Promise<void> {
     await importSubdataSheets(wb, nameToId, idExists);
     await importChecklistSheet(wb);
 
-    await refreshAll();
-    renderPage();
+    await refreshViews();
 
     const msg = `Imported: ${stats.updated} updated, ${stats.added} added` +
       (stats.errors ? `, ${stats.errors} skipped` : '');

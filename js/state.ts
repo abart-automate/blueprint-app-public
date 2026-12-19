@@ -65,7 +65,8 @@ export interface State {
 
   detailType: FormType | null;
   detailId: string | null;
-  detailStack: Array<{ type: FormType | null, id: string | null, slotNumber?: number | null }>;
+  /** Records Back returns to, with where each was scrolled when the user drilled in. */
+  detailStack: Array<{ type: FormType | null, id: string | null, slotNumber?: number | null, scrollTop?: number }>;
   detailSlotNumber: number | null;
   /** Pending field-level edits (key -> value). */
   detailChanges: Record<string, any>;
