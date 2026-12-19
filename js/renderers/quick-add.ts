@@ -2,14 +2,14 @@ import type { EntityType } from '../entity-config.js';
 import type { EditableMediaItem } from '../state.js';
 
 import { ENTITY } from '../entity-config.js';
-import { el, loadCache, showToast, state } from '../state.js';
+import { el, showToast, showToastWithAction, state } from '../state.js';
 import { upsert } from '../db.js';
 import type { FieldDef } from '../entity-config.js';
 import { buildEnumOptions, buildRefOptions, esc, getEffectiveFields } from '../utils.js';
 import { markFormMediaStart, revokeFormMediaUrls, toMediaRefs } from '../media.js';
 import { renderMediaGallery } from './tables.js';
 import { validateRequiredFields, validateUniqueName, _field } from '../operations.js';
-import { navigate, openDetail } from '../app.js';
+import { navigate, openDetail, refreshViews } from '../app.js';
 /* ============================================================
    QUICK ADD MODAL
    A focused, always-available overlay for creating any entity
@@ -278,8 +278,10 @@ function syncRequiredFields(type: EntityType): void {
 
 /**
  * Collects values from the visible quick-add fields, validates, persists the
- * new entity via upsert(), refreshes the relevant cache slice, then closes the
- * modal and shows a success toast with a "View" action.
+ * new entity via upsert(), then closes the modal and brings the screen up to
+ * date in place. If the new record is on screen it is scrolled into view and
+ * flashed; only when it isn't (e.g. an asset added from the Areas page) does
+ * the toast offer "View".
  */
 export async function saveQuickAdd(): Promise<void> {
   const type = state.qaType;
@@ -314,17 +316,20 @@ export async function saveQuickAdd(): Promise<void> {
       item.images = toMediaRefs(state.qaImages);
     }
 
-    const saved = await upsert(type, item);
-    await loadCache([type]);
-
+    const saved   = await upsert(type, item);
+    const savedId = saved.id as string;
     closeQuickAdd();
 
-    const cfg       = ENTITY[type];
-    const savedId   = (saved as any).id as string;
-    showToastWithAction(`${cfg.label} created`, 'success', 'View', () => {
-      void navigate(type);
-      openDetail(type, savedId);
-    });
+    const label    = `${ENTITY[type].label} created`;
+    const revealed = await refreshViews({ type, id: savedId }, { reveal: true });
+    if (revealed) {
+      showToast(label, 'success');
+    } else {
+      showToastWithAction(label, 'success', 'View', () => {
+        void navigate(type);
+        openDetail(type, savedId);
+      });
+    }
   } catch (err) {
     showToast('Save failed', 'error');
     console.error('[quick-add] saveQuickAdd error:', err);
@@ -332,24 +337,4 @@ export async function saveQuickAdd(): Promise<void> {
     el.qaSave.disabled    = false;
     el.qaSave.textContent = 'Save';
   }
-}
-
-/* ---- TOAST WITH ACTION ---- */
-
-/**
- * Shows a toast with a clickable action button.
- * Delegates timer management to showToast() (same 2800 ms window), then
- * replaces the plain text node with interactive markup and enables pointer
- * events so the button is clickable.
- */
-function showToastWithAction(msg: string, cssType: string, actionLabel: string, onAction: () => void): void {
-  showToast(msg, cssType);
-  el.toast.classList.add('has-action');
-  el.toast.innerHTML = `<span>${esc(msg)}</span><button class="toast-action-btn">${esc(actionLabel)}</button>`;
-  el.toast.querySelector<HTMLButtonElement>('.toast-action-btn')
-    ?.addEventListener('click', () => {
-      el.toast.className = 'toast';
-      el.toast.innerHTML = '';
-      onAction();
-    }, { once: true });
 }

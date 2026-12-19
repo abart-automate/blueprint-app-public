@@ -9,10 +9,12 @@ import { buildLegacyNetworkPortRow, calcAreaCompleteness, calcChecklistAutoItems
 import { getFirstMedia, isMediaRef, loadMedia, markFormMediaStart, revokeAllMediaUrls, revokeBlobUrlsInContainer, revokeFormMediaUrls, toMediaRefs } from './media.js';
 import { renderMediaGallery } from './renderers/tables.js';
 import { renderForm } from './renderers/form.js';
-import { enqueueDetailWrite, flushOrBlockPendingAutosave, flushPendingAutosave, renderDetail, resetAutosaveSession } from './renderers/detail.js';
+import { enqueueDetailWrite, flushOrBlockPendingAutosave, flushPendingAutosave, patchChildSection, renderDetail, resetAutosaveSession, revealChildCard } from './renderers/detail.js';
 import { cascadePanelAreaToAssets, clearAllData, deleteItem, importData, showExportOptions } from './operations.js';
 import { restorePhotosFromBackup } from './media-restore.js';
 import { renderPartsLibraryPage } from './parts-library.js';
+import type { ListView } from './view-state.js';
+import { captureListView, detailScrollTop, flashRecord, forgetRenderedDetail, forgetRenderedPage, markPageRendered } from './view-state.js';
 /* ============================================================
    MAIN PAGE CONTROLLER
    Renders home, checklist, and list pages; manages detail panel
@@ -78,6 +80,7 @@ export function _closeDetailImmediate(): void {
   // before the layout branch — ensures desktop (immediate innerHTML = '') and mobile
   // (innerHTML = '' fires 300ms later in setTimeout) both operate on the live DOM.
   revokeBlobUrlsInContainer(el.detail);
+  forgetRenderedDetail(); // the next open starts at the top
   // Release all tracked blob URLs now that the detail panel is gone.
   // (Form-specific URLs are handled by revokeFormMediaUrls in closeSheet.)
   revokeAllMediaUrls();
@@ -87,6 +90,10 @@ export function _closeDetailImmediate(): void {
        plays instead of disappearing instantly. */
     el.detail.classList.add('animating');
     setTimeout(() => {
+      // A record opened during the slide-out (a nav tap, then a card, within
+      // 300 ms) owns the panel now: hiding it here left a blank screen under a
+      // detail header. Same guard as closeSheet().
+      if (state.detailType) return;
       el.detail.classList.remove('animating');
       el.detail.style.display = 'none';
       el.detail.innerHTML = '';
@@ -240,7 +247,7 @@ export async function openDetail(type: EntityType, id: string): Promise<void> {
        the user chooses to fix it) — resetting the edit state below used to
        silently cancel an edit made within the autosave debounce. */
     if (!(await flushOrBlockPendingAutosave())) return;
-    state.detailStack.push({ type: state.detailType, id: state.detailId });
+    state.detailStack.push({ type: state.detailType, id: state.detailId, scrollTop: detailScrollTop(el.detail) });
     /* Reset edit state when drilling into a child so the parent's changes
        don't linger and trigger a false unsaved-changes prompt on the way back. */
     _clearDetailEditState();
@@ -275,15 +282,7 @@ export async function closeDetail(): Promise<void> {
   const proceed = await flushOrBlockPendingAutosave();
   if (!proceed) return; // Invalid edit, user chose "Fix it" — stay on the current detail
 
-  if (state.detailStack.length > 0) {
-    const prev = state.detailStack.pop() as { type: FormType | null, id: string | null, slotNumber?: number | null };
-    state.detailType       = prev.type;
-    state.detailId         = prev.id;
-    state.detailSlotNumber = prev.slotNumber ?? null;
-    renderDetail();
-    syncHeader();
-    return;
-  }
+  if (await _showPreviousDetail()) return;
 
   _closeDetailImmediate();
   // Re-render the list so any autosaved edits (e.g. % complete changes) are immediately
@@ -291,6 +290,33 @@ export async function closeDetail(): Promise<void> {
   // so renderPage() repaints the list without needing a round-trip to IndexedDB first
   // (renderList() does call loadCache(), but from a hot in-memory store).
   await renderPage();
+}
+
+/**
+ * Shows the record Back returns to, scrolled where the user left it.
+ * Resolves false (showing nothing) when the stack is empty.
+ */
+async function _showPreviousDetail(): Promise<boolean> {
+  const prev = state.detailStack.pop();
+  if (!prev) return false;
+  state.detailType       = prev.type;
+  state.detailId         = prev.id;
+  state.detailSlotNumber = prev.slotNumber ?? null;
+  await renderDetail({ scrollTop: prev.scrollTop });
+  syncHeader();
+  return true;
+}
+
+/**
+ * After a delete: if the open detail record (or a record Back would return
+ * to) was deleted, step back to the nearest surviving one, or close the
+ * panel. A panel showing a record that still exists is left open — deleting
+ * a child card from its parent's panel used to close the parent.
+ */
+export async function leaveDeletedDetail(deleted: Set<string>): Promise<void> {
+  state.detailStack = state.detailStack.filter(e => !e.id || !deleted.has(e.id));
+  if (!state.detailType || !deleted.has(state.detailId as string)) return;
+  if (!(await _showPreviousDetail())) _closeDetailImmediate();
 }
 
 /* ============================================================
@@ -417,7 +443,7 @@ export async function openSlotDetail(rackId: string, slotNumber: number): Promis
   if (wasOpen) {
     // Same as openDetail(): save (or block on) the rack's pending edit first.
     if (!(await flushOrBlockPendingAutosave())) return;
-    state.detailStack.push({ type: state.detailType, id: state.detailId, slotNumber: state.detailSlotNumber });
+    state.detailStack.push({ type: state.detailType, id: state.detailId, slotNumber: state.detailSlotNumber, scrollTop: detailScrollTop(el.detail) });
     _clearDetailEditState(); // reset all edit state when drilling into a slot
   }
   state.detailType       = FORM_TYPE.PLC_SLOT;
@@ -526,6 +552,7 @@ export async function navigate(page: string): Promise<void> {
   }
   if (state.formType) closeSheet();
   state.page = page;
+  forgetRenderedPage(); // a nav tap starts the page fresh, even the current one
   window.location.hash = page;
   syncHeader();
   document.querySelectorAll('.nav-btn').forEach(b => {
@@ -700,8 +727,7 @@ export async function undoHistoryEntry(idx: number): Promise<void> {
     showToast('That record no longer exists — removed from history', 'error');
     return;
   }
-  if (state.detailType) await renderDetail({ preserveScroll: true });
-  await renderPage();
+  await refreshViews();
   showToast('Change undone', 'success');
 }
 
@@ -709,9 +735,10 @@ export async function undoHistoryEntry(idx: number): Promise<void> {
    PAGE RENDERING
    ============================================================ */
 
-export const PAGE_RENDERERS = {
+/** Page renderers; list pages take the view to restore (search, filter chip, scroll). */
+export const PAGE_RENDERERS: Record<string, (view: ListView | null) => Promise<void>> = {
   home:           () => renderHome(),
-  areas:          () => renderAreasList(),
+  areas:          view => renderAreasList(view),
   checklist:      () => renderChecklist(),
   'parts-library': () => renderPartsLibraryPage(),
 };
@@ -730,17 +757,82 @@ export function renderPage(): Promise<void> {
   const seq = ++_renderSeq;
   const run = _renderTail.then(async () => {
     if (seq !== _renderSeq) return; // superseded by a newer request
-    // Revoke any blob URLs from the outgoing page's card list before replacing el.main.
-    // hydrateMediaThumbs() creates untracked URLs invisible to revokeAllMediaUrls(); they must
-    // be explicitly revoked here on every page navigation to prevent accumulation toward the
-    // per-page blob URL cap.
-    revokeBlobUrlsInContainer(el.main);
-    el.main.innerHTML = '<div class="spinner"></div>';
-    const renderer = (PAGE_RENDERERS as Record<string, () => Promise<void>>)[state.page]
-      || (() => renderList(state.page as EntityType));
-    await renderer();
+    // Refreshing the page already shown keeps the user's place (search,
+    // filter chip, scroll) and leaves the old content up until the new is
+    // ready. A different page starts fresh behind a spinner, so the old page
+    // never shows under the new page's title.
+    const view = captureListView(el.main);
+    const outgoing = [...el.main.childNodes];
+    _activeList?.dispose(); // a list page sets a new one as it renders
+    _activeList = null;
+    if (!view) {
+      el.main.innerHTML = '<div class="spinner"></div>';
+      el.main.scrollTop = 0;
+    }
+    const renderer = PAGE_RENDERERS[state.page]
+      || ((v: ListView | null) => renderList(state.page as EntityType, { view: v }));
+    await renderer(view);
+    // Revoke the outgoing page's blob URLs (hydrateMediaThumbs() creates untracked
+    // ones invisible to revokeAllMediaUrls()) now that it is off screen; otherwise
+    // they accumulate toward the per-page blob URL cap.
+    const gone = document.createElement('div');
+    for (const node of outgoing) if (!node.isConnected) gone.appendChild(node);
+    revokeBlobUrlsInContainer(gone);
+    if (view) el.main.scrollTop = view.scrollTop;
+    markPageRendered();
   });
   _renderTail = run.catch(err => console.error('[renderPage]', err));
+  return run;
+}
+
+/** Scrolls to and flashes a record's card on the current page (list controller first, then any card, e.g. Areas). */
+function _revealRecord(id: string): boolean {
+  if (_activeList?.reveal(id)) return true;
+  const card = el.main.querySelector<HTMLElement>(`[data-id="${CSS.escape(id)}"]:is(.card, .area-card)`);
+  if (!card) return false;
+  flashRecord(card);
+  return true;
+}
+
+/** A record that was just created or edited. */
+export type RecordChange = { type: EntityType, id: string };
+
+let _refreshTail: Promise<unknown> = Promise.resolve();
+
+/**
+ * The one way to bring the screen up to date after data changed. Reloads
+ * what changed into the cache, then updates as little of the screen as
+ * shows the change. Given the one record that changed:
+ *  - a list of its type on screen updates just that record's card
+ *    (renderList's controller);
+ *  - an open detail record with a child section of its type updates just
+ *    that section (patchChildSection) — the rest of the panel, and any edit
+ *    in progress there, is left alone.
+ * Anything else — bulk changes, deletes (which can cascade and unlink other
+ * records), a change to another type (which can move counts between cards),
+ * or a change to the open record itself — re-renders the page and/or panel
+ * in place, keeping scroll, search, filter, open sections and focus.
+ * With `reveal`, scrolls the changed record's card into view and flashes it
+ * (in the panel's child section, else on the page). Resolves true if it did.
+ * Calls run one at a time, in order.
+ */
+export function refreshViews(change?: RecordChange, { reveal = false }: { reveal?: boolean } = {}): Promise<boolean> {
+  const run = _refreshTail.then(async () => {
+    await refreshAll();
+    await _renderTail; // never patch a list that a pending page render is about to replace
+    const record = change && state.refs[change.type]?.[change.id];
+    if (record && _activeList?.type === change.type) _activeList.upsert(record);
+    else await renderPage();
+    if (state.detailType) {
+      const patched = !!record && change.id !== state.detailId && patchChildSection(change.type);
+      if (!patched) await renderDetail();
+    }
+    if (!reveal || !change) return false;
+    // The panel first: on mobile it covers the page, and on desktop it is where
+    // the user just tapped "+ Add".
+    return (!!state.detailType && revealChildCard(change.type, change.id)) || _revealRecord(change.id);
+  });
+  _refreshTail = run.catch(err => console.error('[refreshViews]', err));
   return run;
 }
 
@@ -1136,36 +1228,48 @@ export function openPlantForm(): void {
   requestAnimationFrame(() => requestAnimationFrame(() => el.sheet.classList.add('open')));
 }
 
+/* ---- LIST PAGE SHELL (shared by the Areas page and entity lists) ---- */
+
+/** Search box, optional filter-chip row and the empty card container of a list page. */
+function buildListShell({ plural, search, chips = '', listId, listClass }: { plural: string, search: string, chips?: string, listId: string, listClass: string }): string {
+  return `
+    <div class="search-wrap">
+      <span class="search-icon">
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+      </span>
+      <input id="list-search" class="search-input" type="search" placeholder="Search ${esc(plural.toLowerCase())}…" value="${esc(search)}">
+    </div>
+    ${chips}
+    <div id="${listId}" class="${listClass}"></div>
+  `;
+}
+
+/** A list page's empty state: nothing created yet, or nothing matching the search/filter. */
+function emptyListHtml(hasItems: boolean, plural: string, label: string): string {
+  return hasItems
+    ? `<div class="empty"><svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg><h3>No results</h3><p>Try a different search or filter.</p></div>`
+    : `<div class="empty"><svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg><h3>No ${esc(plural)} yet</h3><p>Tap <strong>+</strong> to add your first ${esc(label.toLowerCase())}.</p></div>`;
+}
+
 /* ---- AREAS LIST ---- */
-export async function renderAreasList(): Promise<void> {
+export async function renderAreasList(view: ListView | null = null): Promise<void> {
   await refreshAll();
   // sortByName's { name?: string } param triggers TS's weak-type-detection against
   // DbRecord's index signature ("no properties in common") — see detail.js's identical fix.
   const areas = [...(state.cache.areas || [])].sort(sortByName as (a: DbRecord, b: DbRecord) => number);
 
-  el.main.innerHTML = `
-    <div class="search-wrap">
-      <span class="search-icon">
-        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-      </span>
-      <input id="list-search" class="search-input" type="search" placeholder="Search areas…">
-    </div>
-    <div id="area-list" class="area-list"></div>
-  `;
+  el.main.innerHTML = buildListShell({ plural: 'Areas', search: view?.search ?? '', listId: 'area-list', listClass: 'area-list' });
 
-  const list = el.main.querySelector('#area-list') as HTMLElement;
+  const list   = el.main.querySelector('#area-list') as HTMLElement;
+  const search = el.main.querySelector('#list-search') as HTMLInputElement;
 
   const render = () => {
-    const q = (el.main.querySelector('#list-search') as HTMLInputElement | null)?.value?.toLowerCase() || '';
+    const q = search.value.toLowerCase();
     const shown = q ? areas.filter(a => a.name?.toLowerCase().includes(q)) : areas;
-
     if (!shown.length) {
-      list.innerHTML = areas.length === 0
-        ? `<div class="empty"><svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg><h3>No Areas yet</h3><p>Tap <strong>+</strong> to add your first area.</p></div>`
-        : `<div class="empty"><svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg><h3>No results</h3><p>Try a different search.</p></div>`;
+      list.innerHTML = emptyListHtml(areas.length > 0, 'Areas', 'Area');
       return;
     }
-
     list.innerHTML = shown.map(area => {
       const panelItems = (state.cache.panels  || []).filter(p => p.areaId === area.id);
       const panelIds   = new Set(panelItems.map(p => p.id));
@@ -1178,21 +1282,21 @@ export async function renderAreasList(): Promise<void> {
       };
       return areaCardHTML(area, counts);
     }).join('');
-
-    list.querySelectorAll('.area-card').forEach(card0 => {
-      const card = card0 as HTMLElement;
-      card.addEventListener('click', () => openDetail('areas', card.dataset.id as string));
-    });
-    list.querySelectorAll('.area-card-delete').forEach(btn0 => {
-      const btn = btn0 as HTMLElement;
-      btn.addEventListener('click', e => {
-        e.stopPropagation();
-        deleteItem('areas', btn.dataset.id as string, btn.dataset.name as string);
-      });
-    });
   };
 
-  (el.main.querySelector('#list-search') as HTMLElement).addEventListener('input', render);
+  // One delegated listener covers every card, as in renderList.
+  list.addEventListener('click', e => {
+    const target = e.target as HTMLElement;
+    const del = target.closest<HTMLElement>('.area-card-delete');
+    if (del) {
+      e.stopPropagation();
+      deleteItem('areas', del.dataset.id as string, del.dataset.name as string);
+      return;
+    }
+    const card = target.closest<HTMLElement>('.area-card');
+    if (card?.dataset.id) openDetail('areas', card.dataset.id);
+  });
+  search.addEventListener('input', render);
   render();
 }
 
@@ -1233,36 +1337,72 @@ export function areaCardHTML(area: DbRecord, counts: { panels: number, power: nu
 /** Cards renderList builds per batch: the first batch at once, the rest on scroll. */
 const LIST_BATCH = 150;
 
-export async function renderList(type: EntityType, opts: { preFilter?: (item: DbRecord) => boolean, label?: string, plural?: string, chipField?: string } = {}): Promise<void> {
+/**
+ * The entity list on screen, so a change to one of its records can update
+ * that one card instead of rebuilding the page (see refreshViews).
+ */
+type ListController = {
+  type: EntityType,
+  /** Adds or updates one record's card in place (sorted, filtered, batched like the rest). */
+  upsert(record: DbRecord): void,
+  /**
+   * Brings a record's card into view and flashes it, clearing the search and
+   * filter if they hide it. False if the record isn't on this list.
+   */
+  reveal(id: string): boolean,
+  /** Detaches the list's listeners from the long-lived #app-main. */
+  dispose(): void,
+};
+
+/** The list currently on screen (null on non-list pages). */
+let _activeList: ListController | null = null;
+
+export async function renderList(type: EntityType, opts: { preFilter?: (item: DbRecord) => boolean, label?: string, plural?: string, chipField?: string, view?: ListView | null } = {}): Promise<void> {
   await loadCache(['areas', 'panels', 'power', 'safety', 'networks', 'assets']);
+  const byName = sortByName as (a: DbRecord, b: DbRecord) => number;
   let items = state.cache[type] || [];
   if (opts.preFilter) items = items.filter(opts.preFilter);
-  items = [...items].sort(sortByName as (a: DbRecord, b: DbRecord) => number);
+  items = [...items].sort(byName);
   const cfg        = ENTITY[type];
   const cfgLabel   = opts.label  || cfg.label;
   const cfgPlural  = opts.plural || cfg.plural;
 
-  const parentFilter = buildParentFilterChips(type, items, opts.chipField);
+  const parentFilter = buildParentFilterChips(type, items, opts.chipField, opts.view?.chip);
 
   // Revoke card thumbnails from any previous list before replacing el.main content.
   // This covers direct calls (e.g., post-form-save paths) where renderPage() is not the entry.
   revokeBlobUrlsInContainer(el.main);
-  el.main.innerHTML = `
-    <div class="search-wrap">
-      <span class="search-icon">
-        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-      </span>
-      <input id="list-search" class="search-input" type="search" placeholder="Search ${cfgPlural.toLowerCase()}…">
-    </div>
-    ${parentFilter.html}
-    <div id="card-list" class="card-list"></div>
-  `;
+  el.main.innerHTML = buildListShell({ plural: cfgPlural, search: opts.view?.search ?? '', chips: parentFilter.html, listId: 'card-list', listClass: 'card-list' });
 
   parentFilter.bind(el.main);
 
-  const list = el.main.querySelector('#card-list') as HTMLElement;
-  let activeParent = 'all';
+  const list   = el.main.querySelector('#card-list') as HTMLElement;
+  const search = el.main.querySelector('#list-search') as HTMLInputElement;
+  let activeParent = parentFilter.active;
+  let chipsHtml    = parentFilter.html;
   let observer: IntersectionObserver | null = null;
+  /** The items passing the search and chip, in order; the first `rendered` have cards. */
+  let shown: DbRecord[] = [];
+  let rendered = 0;
+  let sentinel: HTMLElement | null = null;
+
+  const matches = (item: DbRecord): boolean => {
+    const q = search.value.toLowerCase();
+    const matchQ = !q || item.name?.toLowerCase().includes(q) || item.description?.toLowerCase().includes(q) || item.tag?.toLowerCase().includes(q);
+    return !!matchQ && (activeParent === 'all' || matchParentChip(type, item, activeParent, opts.chipField));
+  };
+
+  const appendBatch = () => {
+    if (!sentinel) return;
+    const batch = shown.slice(rendered, rendered + LIST_BATCH);
+    rendered += batch.length;
+    sentinel.insertAdjacentHTML('beforebegin', batch.map(item => cardHTML(type, item)).join(''));
+    if (rendered >= shown.length) { observer?.disconnect(); observer = null; sentinel.remove(); sentinel = null; return; }
+    // Re-observing always delivers a fresh report, so if the end of the list is
+    // still near the viewport (fast fling, tall screen) the next batch follows;
+    // waiting for a visibility *change* alone can stall.
+    if (observer) { observer.unobserve(sentinel); observer.observe(sentinel); }
+  };
 
   const render = () => {
     // Revoke outgoing card thumbnail blob URLs before replacing the card list.
@@ -1272,17 +1412,12 @@ export async function renderList(type: EntityType, opts: { preFilter?: (item: Db
     revokeBlobUrlsInContainer(list);
     observer?.disconnect();
     observer = null;
-    const q     = (el.main.querySelector('#list-search') as HTMLInputElement | null)?.value?.toLowerCase() || '';
-    const shown = items.filter(item => {
-      const matchQ = !q || item.name?.toLowerCase().includes(q) || item.description?.toLowerCase().includes(q) || item.tag?.toLowerCase().includes(q);
-      const matchP = activeParent === 'all' || matchParentChip(type, item, activeParent, opts.chipField);
-      return matchQ && matchP;
-    });
+    shown = items.filter(matches);
+    rendered = 0;
 
     if (!shown.length) {
-      list.innerHTML = items.length === 0
-        ? `<div class="empty"><svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg><h3>No ${cfgPlural} yet</h3><p>Tap <strong>+</strong> to add your first ${cfgLabel.toLowerCase()}.</p></div>`
-        : `<div class="empty"><svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg><h3>No results</h3><p>Try a different search or filter.</p></div>`;
+      sentinel = null;
+      list.innerHTML = emptyListHtml(items.length > 0, cfgPlural, cfgLabel);
       return;
     }
 
@@ -1290,31 +1425,36 @@ export async function renderList(type: EntityType, opts: { preFilter?: (item: Db
     // and the rest as the user scrolls near the end, rather than laying out every
     // card up front. Search and the filter chips always cover all items.
     list.innerHTML = '';
-    let rendered = 0;
-    const sentinel = document.createElement('div');
+    sentinel = document.createElement('div');
     sentinel.className = 'card-list-sentinel';
     sentinel.style.height = '1px'; // a zero-height target may never report as intersecting
     list.appendChild(sentinel);
-    const appendBatch = () => {
-      const batch = shown.slice(rendered, rendered + LIST_BATCH);
-      rendered += batch.length;
-      sentinel.insertAdjacentHTML('beforebegin', batch.map(item => cardHTML(type, item)).join(''));
-      if (rendered >= shown.length) { observer?.disconnect(); observer = null; sentinel.remove(); return; }
-      // Re-observing always delivers a fresh report, so if the end of the list is
-      // still near the viewport (fast fling, tall screen) the next batch follows;
-      // waiting for a visibility *change* alone can stall.
-      if (observer) { observer.unobserve(sentinel); observer.observe(sentinel); }
-    };
     if (shown.length > LIST_BATCH && typeof IntersectionObserver !== 'undefined') {
       observer = new IntersectionObserver(entries => {
         if (entries.some(en => en.isIntersecting)) appendBatch();
       }, { rootMargin: '800px 0px' });
       appendBatch();
-      observer?.observe(sentinel);
+      if (sentinel) observer?.observe(sentinel);
     } else {
       while (rendered < shown.length) appendBatch();
     }
   };
+
+  /** Rebuilds the chip row if the set of chips changed (e.g. a record with a new Device Class). */
+  const syncChips = () => {
+    const next = buildParentFilterChips(type, items, opts.chipField, activeParent);
+    if (next.html === chipsHtml) return;
+    chipsHtml = next.html;
+    const tpl = document.createElement('template');
+    tpl.innerHTML = next.html.trim();
+    const current = el.main.querySelector('#filter-chips');
+    if (current) current.replaceWith(...tpl.content.childNodes);
+    else el.main.querySelector('.search-wrap')?.after(...tpl.content.childNodes);
+    next.bind(el.main);
+    activeParent = next.active;
+  };
+
+  const cardEl = (id: string) => list.querySelector<HTMLElement>(`.card[data-id="${CSS.escape(id)}"]`);
 
   // One delegated listener covers every card, including later batches.
   list.addEventListener('click', e => {
@@ -1329,9 +1469,67 @@ export async function renderList(type: EntityType, opts: { preFilter?: (item: Db
     if (card && list.contains(card) && card.dataset.id) openDetail(type, card.dataset.id);
   });
 
-  (el.main.querySelector('#list-search') as HTMLElement).addEventListener('input', render);
-  el.main.addEventListener('chip-change', e => { activeParent = (e as CustomEvent).detail; render(); });
+  // #app-main outlives this list: its listener goes when the list does.
+  const listeners = new AbortController();
+  search.addEventListener('input', render);
+  el.main.addEventListener('chip-change', e => { activeParent = (e as CustomEvent).detail; render(); }, { signal: listeners.signal });
   render();
+  // Restoring a scroll position (an in-place refresh): build enough batches to
+  // reach it, or the scroll would stop short at the end of the first batch.
+  const want = opts.view?.scrollTop ?? 0;
+  while (rendered < shown.length && el.main.scrollHeight - el.main.clientHeight < want) appendBatch();
+
+  _activeList?.dispose();
+  _activeList = {
+    type,
+    upsert(record) {
+      const keep = !opts.preFilter || opts.preFilter(record);
+      const at = items.findIndex(i => i.id === record.id);
+      if (at !== -1) items.splice(at, 1);
+      if (keep) {
+        const pos = items.findIndex(i => byName(record, i) < 0);
+        items.splice(pos === -1 ? items.length : pos, 0, record);
+      }
+      syncChips();
+
+      const wasShown = shown.findIndex(i => i.id === record.id);
+      const existing = cardEl(record.id as string);
+      if (wasShown !== -1) shown.splice(wasShown, 1);
+      if (existing) { revokeBlobUrlsInContainer(existing); existing.remove(); rendered--; }
+      // The empty state can't take a card: rebuild instead.
+      if (!keep || !matches(record)) { if (!shown.length) render(); return; }
+      if (!shown.length) { render(); return; }
+
+      const pos = shown.findIndex(i => byName(record, i) < 0);
+      const idx = pos === -1 ? shown.length : pos;
+      shown.splice(idx, 0, record);
+      // Past the cards built so far: its batch will build it.
+      if (idx > rendered) return;
+      const next = shown[idx + 1] ? cardEl(shown[idx + 1].id as string) : null;
+      const anchor = next ?? sentinel;
+      const tpl = document.createElement('template');
+      tpl.innerHTML = cardHTML(type, record).trim();
+      if (anchor) anchor.before(tpl.content); else list.appendChild(tpl.content);
+      rendered++;
+    },
+    reveal(id) {
+      if (!items.some(i => i.id === id)) return false;
+      if (!shown.some(i => i.id === id)) {
+        // The search or filter hides it: show everything, then find it.
+        search.value = '';
+        activeParent = 'all';
+        el.main.querySelectorAll('#filter-chips .chip').forEach(c => c.classList.toggle('active', (c as HTMLElement).dataset.val === 'all'));
+        render();
+      }
+      const idx = shown.findIndex(i => i.id === id);
+      while (rendered <= idx && sentinel) appendBatch();
+      const card = cardEl(id);
+      if (!card) return false;
+      flashRecord(card);
+      return true;
+    },
+    dispose() { listeners.abort(); observer?.disconnect(); },
+  };
 }
 
 export function _cardLocationLine(type: EntityType, item: DbRecord, cfg: EntityConfig): string {
@@ -1460,7 +1658,12 @@ export function cardHTML(type: EntityType, item: DbRecord, { contextNetworkId }:
 /* ---- PARENT FILTER CHIPS ---- */
 // Returns { html, bind } where html is the chip row markup and bind(container)
 // wires click events. Split so the caller can inject html first, then call bind.
-export function buildParentFilterChips(type: EntityType, items: DbRecord[], chipFieldKey?: string): { html: string, bind: (container: Element) => void } {
+/**
+ * `active` pre-selects a chip (an in-place refresh keeping the user's filter);
+ * it falls back to "All" if that chip no longer exists. The returned `active`
+ * is the chip actually selected.
+ */
+export function buildParentFilterChips(type: EntityType, items: DbRecord[], chipFieldKey?: string, active: string = 'all'): { html: string, bind: (container: Element) => void, active: string } {
   const bindChips = (container: Element) => {
     const chips = container.querySelector('#filter-chips');
     if (!chips) return;
@@ -1471,6 +1674,21 @@ export function buildParentFilterChips(type: EntityType, items: DbRecord[], chip
       chip.classList.add('active');
       container.dispatchEvent(new CustomEvent('chip-change', { detail: chip.dataset.val }));
     });
+  };
+
+  const NO_CHIPS = { html: '', bind: () => {}, active: 'all' };
+  /** The chip row: "All" plus one chip per option, with `active` selected if it is still offered. */
+  const chipRow = (options: Array<{ val: string, label: string }>) => {
+    const selected = options.some(o => o.val === active) ? active : 'all';
+    const chip = (val: string, label: string) =>
+      `<button class="chip${val === selected ? ' active' : ''}" data-val="${esc(val)}">${esc(label)}</button>`;
+    const html = `
+      <div class="chips" id="filter-chips">
+        ${chip('all', 'All')}
+        ${options.map(o => chip(o.val, o.label)).join('')}
+      </div>
+    `;
+    return { html, bind: bindChips, active: selected };
   };
 
   const parentField = chipFieldKey
@@ -1484,19 +1702,15 @@ export function buildParentFilterChips(type: EntityType, items: DbRecord[], chip
     const refStore = (parentField as RefFieldDef).refStore;
     const parentIds = [...new Set(items.map(i => i[parentField.key]).filter(Boolean))];
     const hasUnassigned = items.some(i => !i[parentField.key]);
-    if (!parentIds.length && !hasUnassigned) return { html: '', bind: () => {} };
+    if (!parentIds.length && !hasUnassigned) return NO_CHIPS;
     // .filter(Boolean) narrows out undefined entries at runtime but TS can't infer that
     // from a plain truthiness check — cast back to the non-undefined element type.
     const parents = parentIds.map(id => state.refs[refStore]?.[id]).filter(Boolean) as DbRecord[];
-    if (!parents.length && !hasUnassigned) return { html: '', bind: () => {} };
-    const html = `
-      <div class="chips" id="filter-chips">
-        <button class="chip active" data-val="all">All</button>
-        ${parents.map(p => `<button class="chip" data-val="${p.id}">${esc(p.name)}</button>`).join('')}
-        ${hasUnassigned ? `<button class="chip" data-val="unassigned">Unassigned</button>` : ''}
-      </div>
-    `;
-    return { html, bind: bindChips };
+    if (!parents.length && !hasUnassigned) return NO_CHIPS;
+    return chipRow([
+      ...parents.map(p => ({ val: p.id as string, label: p.name as string })),
+      ...(hasUnassigned ? [{ val: 'unassigned', label: 'Unassigned' }] : []),
+    ]);
   }
 
   // enumFilterChip is declared only on EnumFieldDef, not the shared FieldDef union —
@@ -1504,17 +1718,11 @@ export function buildParentFilterChips(type: EntityType, items: DbRecord[], chip
   const enumField = ENTITY[type]?.fields.find(f => (f as any).enumFilterChip);
   if (enumField) {
     const values = [...new Set(items.map(i => i[enumField.key]).filter(Boolean))];
-    if (!values.length) return { html: '', bind: () => {} };
-    const html = `
-      <div class="chips" id="filter-chips">
-        <button class="chip active" data-val="all">All</button>
-        ${values.map(v => `<button class="chip" data-val="${esc(v)}">${esc(v)}</button>`).join('')}
-      </div>
-    `;
-    return { html, bind: bindChips };
+    if (!values.length) return NO_CHIPS;
+    return chipRow(values.map(v => ({ val: String(v), label: String(v) })));
   }
 
-  return { html: '', bind: () => {} };
+  return NO_CHIPS;
 }
 
 export function matchParentChip(type: EntityType, item: DbRecord, parentId: string, chipFieldKey?: string): boolean {

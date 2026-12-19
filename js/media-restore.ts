@@ -3,9 +3,9 @@ import type { InlineMediaItem, MediaFields, MediaRef, StoredMediaEntry } from '.
 
 import { ENTITY_STORES, getAll, getSetting, setSetting, upsert } from './db.js';
 import { classifyMediaEntry, entityMediaLists, importInlineMedia, loadEntityMedia, readMediaForExport, toMediaRef } from './media.js';
-import { refreshAll, showToast } from './state.js';
+import { showToast } from './state.js';
 import { hideExportProgress, openJsonExportFile, showExportProgress, updateProgress } from './export.js';
-import { renderPage } from './app.js';
+import { refreshViews } from './app.js';
 import { CHECKLIST_SETTING_ID } from './json-format.js';
 import { errorMessage } from './utils.js';
 /* ============================================================
@@ -171,8 +171,7 @@ export async function restorePhotosFromBackup(): Promise<void> {
     if (updatedChecklist.some((c, i) => c !== checklist[i])) await setSetting('checklistItems', updatedChecklist);
 
     hideExportProgress();
-    await refreshAll();
-    renderPage();
+    await refreshViews();
     const remaining = totalMissing - restored;
     showToast(remaining
       ? `Restored ${restored} photo(s); ${remaining} still unavailable (${stillMissing.slice(0, 5).join(', ')}${stillMissing.length > 5 ? '…' : ''}).`

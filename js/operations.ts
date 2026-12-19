@@ -12,7 +12,7 @@ import { classifyMediaEntry, collectEntityMedia, countInlineEntries, importInlin
 import { collectReferencedMediaIds } from './media-migration.js';
 import { flushPendingAutosave, renderDetail, resetAutosaveSession } from './renderers/detail.js';
 import { savePartsLibForm } from './parts-library.js';
-import { _closeDetailImmediate, closeDetail, closeSheet, loadEditHistory, openDetail, refreshHistoryUi, renderPage } from './app.js';
+import { _closeDetailImmediate, closeSheet, leaveDeletedDetail, loadEditHistory, openDetail, refreshHistoryUi, refreshViews, renderPage } from './app.js';
 import { stripDeletedRefs, withSlotUids } from './integrity.js';
 import { confirmLargeExport, deliverExport, estimateMediaBytes, exportExcel, exportToZip, formatBytes, hideExportProgress, openJsonExportFile, showExportProgress, updateProgress } from './export.js';
 import { buildJsonExportBlob, forEachMediaRecord, mapRowMediaRecords } from './json-format.js';
@@ -95,13 +95,11 @@ export async function savePickerForm(): Promise<void> {
       ? withAddedNetworkPort(existing, parentId)
       : { ...existing, [parentField]: parentId });
   }
-  await refreshAll();
   const count = selected.size;
   const pcfg  = (ENTITY as Record<string, EntityConfig>)[childType];
   closeSheet();
   showToast(`${count} ${pcfg.label}${count > 1 ? 's' : ''} assigned`, 'success');
-  renderPage();
-  if (state.detailType) renderDetail();
+  await refreshViews();
 }
 
 export async function saveSlotForm(): Promise<void> {
@@ -154,11 +152,9 @@ export async function saveSlotForm(): Promise<void> {
     if (ipError) { showToast(ipError, 'error'); return; }
     try {
       await upsert('assets', { ...rack, slots: numbered });
-      await refreshAll();
       closeSheet();
       showToast('Card saved', 'success');
-      renderPage();
-      renderDetail({ preserveScroll: true });
+      await refreshViews({ type: 'assets', id: rackId });
     } catch (err) {
       // Surface hidden exceptions (quota exceeded, transaction failure, etc.)
       // that would otherwise be swallowed as unhandled promise rejections.
@@ -401,6 +397,7 @@ export async function saveEntityForm(): Promise<void> {
     }
   }
 
+  const isNew = !state.formId;
   const saved = await upsert(type, item);
 
   // When a panel's area changes, propagate the new areaId to every asset assigned to that panel
@@ -409,12 +406,10 @@ export async function saveEntityForm(): Promise<void> {
     await cascadePanelAreaToAssets(saved.id as string, saved.areaId);
   }
 
-  await refreshAll();
   closeSheet();
   showToast(`${cfg.label} saved`, 'success');
-
-  renderPage();
-  if (state.detailType) renderDetail();
+  // A new record (e.g. "+ Add" from a parent's panel) is shown where the user is looking.
+  await refreshViews({ type, id: saved.id as string }, { reveal: isNew });
 }
 
 /* ============================================================
@@ -487,10 +482,9 @@ export async function deleteItem(type: EntityType, id: string, name: string): Pr
   // plus its undo-history entries, is removed — not just the child relation.
   await scrubReferencesTo(deleted);
 
-  await refreshAll();
-  closeDetail();
+  await leaveDeletedDetail(deleted);
   showToast(`${ENTITY[type].label} deleted`);
-  renderPage();
+  await refreshViews();
 }
 
 export async function cascadeDeleteItem(type: EntityType, id: string, deleted?: Set<string>): Promise<void> {
@@ -582,9 +576,8 @@ export async function clearAllData(): Promise<void> {
   revokeAllMediaUrls();
   await loadEditHistory(); // settings were cleared — drop the in-memory undo history too
   refreshHistoryUi();
-  await refreshAll();
   showToast('All data cleared', 'success');
-  renderPage();
+  await refreshViews();
 }
 
 /* ============================================================
@@ -764,10 +757,9 @@ export async function duplicateItem(type: EntityType, id: string): Promise<void>
     }));
   }
 
-  await refreshAll();
   showToast(`${cfg.label} duplicated`, 'success');
-  renderPage();
-  openDetail(type, saved.id as string);
+  await refreshViews();
+  await openDetail(type, saved.id as string);
 }
 
 /* ============================================================
@@ -1091,12 +1083,11 @@ export async function processImportFile(file: File): Promise<void> {
     await loadEditHistory(); // the undo history now comes from the imported settings
     refreshHistoryUi();
 
-    await refreshAll();
     const notes: string[] = [];
     if (skipped) notes.push(`${skipped} record${skipped > 1 ? 's' : ''} skipped`);
     if (progress.damaged) notes.push(`${progress.damaged} photo(s) in the file were unreadable`);
     showToast(notes.length ? `Data imported — ${notes.join('; ')}` : 'Data imported successfully', notes.length ? 'error' : 'success');
-    renderPage();
+    await refreshViews();
   } catch (err) {
     console.error('Import failed:', err);
     showToast('Import failed: ' + errorMessage(err), 'error');

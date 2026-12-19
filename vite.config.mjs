@@ -57,7 +57,9 @@ export default defineConfig({
   test: {
     include: ['js/**/*.test.ts'],
   },
-  plugins: [
+  // Not under Vitest: vite-plugin-pwa in the test config leaves Vitest 5 unable
+  // to find its runner (every suite fails with "no tests"). Tests don't need it.
+  plugins: process.env.VITEST ? [] : [
     VitePWA({
       // Our own hand-written sw.js (see that file for why: a specific
       // gated-activation update flow, and a git-tree-hash build stamp
