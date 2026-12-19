@@ -163,3 +163,56 @@ test.describe('list pages', () => {
     await expect(main(app).locator('#list-search')).toHaveValue('');
   });
 });
+
+test.describe('Quick Add', () => {
+  test.beforeEach(async ({ seedData }) => { await seedData(manyAssetsPlant(80)); });
+
+  async function quickAddAsset(page: Page, name: string): Promise<void> {
+    await page.locator('#add-btn').click();
+    await expect(page.locator('#qa-modal')).toHaveClass(/open/);
+    await page.locator('#qa-type-bar .qa-type-chip[data-qa-type="assets"]').click();
+    await page.locator('#qa-body #f-name').fill(name);
+    await page.locator('#qa-body #f-assetClass').selectOption('Field Device');
+    await page.locator('#qa-save').click();
+  }
+
+  test('the new record appears on the list in place, scrolled to and flashed, without a View prompt', async ({ app }) => {
+    await goTo(app, 'assets');
+    await main(app).locator('#list-search').fill('Test Field');
+    const anchor = main(app).locator('.card[data-id="asset-many-040"]');
+    await anchor.scrollIntoViewIfNeeded();
+    // Mark every card now on screen: an in-place patch keeps these exact nodes.
+    await main(app).evaluate(m => m.querySelectorAll('.card').forEach(c => c.setAttribute('data-kept', '1')));
+
+    await quickAddAsset(app, 'Test Field Device 040b'); // sorts right after 040
+
+    const added = main(app).locator('.card', { hasText: 'Test Field Device 040b' });
+    await expect(added).toBeVisible();
+    await expect(added).toBeInViewport();
+    await expect(added).toHaveClass(/card-flash/);
+    await expect(main(app).locator('#list-search')).toHaveValue('Test Field');
+    await expect(main(app).locator('.card[data-id="asset-many-040"]')).toHaveAttribute('data-kept', '1');
+    await expect(app.locator('#toast')).toContainText('Asset created');
+    await expect(app.locator('#toast .toast-action-btn')).toHaveCount(0);
+  });
+
+  test('a new area is flashed on the Areas page', async ({ app }) => {
+    await goTo(app, 'areas');
+    await app.locator('#add-btn').click();
+    await app.locator('#qa-body #f-name').fill('Test Area West');
+    await app.locator('#qa-save').click();
+    const card = main(app).locator('.area-card', { hasText: 'Test Area West' });
+    await expect(card).toHaveClass(/card-flash/);
+    await expect(app.locator('#toast .toast-action-btn')).toHaveCount(0);
+  });
+
+  test('from another page, counts update in place and the toast offers View', async ({ app }) => {
+    await goTo(app, 'home');
+    await quickAddAsset(app, 'Test Field Device New');
+    await expect(app.locator('#toast .toast-action-btn')).toHaveText('View');
+    await expect(app.locator('.stat-card[data-nav="assets"] .stat-count')).toHaveText(String(3 + 80 + 1));
+
+    await app.locator('#toast .toast-action-btn').click();
+    await expect(field(app, 'name')).toHaveValue('Test Field Device New');
+  });
+});

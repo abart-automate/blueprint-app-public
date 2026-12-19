@@ -303,6 +303,26 @@ export function showToast(msg: string, type: string = ''): void {
   toastTimer = setTimeout(() => { el.toast.className = 'toast'; }, 2800);
 }
 
+/**
+ * A toast with one button (e.g. "View"), on the same 2800 ms timer as
+ * showToast(). The toast takes pointer events only while it has an action.
+ */
+export function showToastWithAction(msg: string, cssType: string, actionLabel: string, onAction: () => void): void {
+  showToast(msg, cssType);
+  el.toast.classList.add('has-action');
+  const text = document.createElement('span');
+  text.textContent = msg;
+  const btn = document.createElement('button');
+  btn.className = 'toast-action-btn';
+  btn.textContent = actionLabel;
+  btn.addEventListener('click', () => {
+    el.toast.className = 'toast';
+    el.toast.replaceChildren();
+    onAction();
+  }, { once: true });
+  el.toast.replaceChildren(text, btn);
+}
+
 /* ---- CONFIRM DIALOG ---- */
 
 /**

@@ -172,3 +172,15 @@ export function _resetViewState(): void {
   _renderedDetailKey = null;
   _renderedPage = null;
 }
+
+/* ---- Showing a new record ---- */
+
+/** Scrolls a card into view and briefly highlights it (a record just created). */
+export function flashRecord(card: HTMLElement): void {
+  const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  card.scrollIntoView({ block: 'nearest', behavior: reduceMotion ? 'auto' : 'smooth' });
+  card.classList.remove('card-flash');
+  void card.offsetWidth; // restart the animation if it is already running
+  card.classList.add('card-flash');
+  card.addEventListener('animationend', () => card.classList.remove('card-flash'), { once: true });
+}

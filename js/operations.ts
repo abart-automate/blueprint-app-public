@@ -154,7 +154,7 @@ export async function saveSlotForm(): Promise<void> {
       await upsert('assets', { ...rack, slots: numbered });
       closeSheet();
       showToast('Card saved', 'success');
-      await refreshViews();
+      await refreshViews({ type: 'assets', id: rackId });
     } catch (err) {
       // Surface hidden exceptions (quota exceeded, transaction failure, etc.)
       // that would otherwise be swallowed as unhandled promise rejections.
@@ -397,6 +397,7 @@ export async function saveEntityForm(): Promise<void> {
     }
   }
 
+  const isNew = !state.formId;
   const saved = await upsert(type, item);
 
   // When a panel's area changes, propagate the new areaId to every asset assigned to that panel
@@ -407,7 +408,8 @@ export async function saveEntityForm(): Promise<void> {
 
   closeSheet();
   showToast(`${cfg.label} saved`, 'success');
-  await refreshViews();
+  // A new record (e.g. "+ Add" from a parent's panel) is shown where the user is looking.
+  await refreshViews({ type, id: saved.id as string }, { reveal: isNew });
 }
 
 /* ============================================================

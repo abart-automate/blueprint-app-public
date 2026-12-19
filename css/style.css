@@ -381,6 +381,15 @@ body {
   transition: transform 0.1s, box-shadow 0.1s;
 }
 .card:active { transform: scale(0.98); box-shadow: none; }
+/* A record just created: a short highlight so the eye finds it (view-state.ts flashRecord). */
+.card-flash { animation: card-flash 1.6s ease-out; }
+@keyframes card-flash {
+  0%, 30% { box-shadow: 0 0 0 3px var(--primary), var(--shadow); background: var(--primary-lt); }
+  100%    { box-shadow: var(--shadow); background: var(--surface); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .card-flash { animation-duration: 2.4s; animation-timing-function: steps(1, end); }
+}
 .card-row {
   display: flex;
   gap: 12px;

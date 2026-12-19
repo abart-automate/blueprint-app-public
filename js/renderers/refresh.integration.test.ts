@@ -23,6 +23,7 @@ const { state, initEl } = stateModule;
 const el = () => stateModule.el;
 const { renderDetail } = await import('./detail.js');
 const { _resetViewState } = await import('../view-state.js');
+const { refreshViews, renderPage } = await import('../app.js');
 
 initEl();
 
@@ -104,5 +105,73 @@ describe('detail re-render keeps the user\'s place', () => {
     el().detail.querySelector<HTMLInputElement>('[data-edit-field="name"]')!.focus();
     await openInPanel('areas', 'area-r-2');
     expect(document.activeElement?.closest('#detail-panel')).toBeNull();
+  });
+});
+
+describe('list refresh patches one card', () => {
+  const cards = () => [...el().main.querySelectorAll<HTMLElement>('#card-list .card')];
+  const names = () => cards().map(c => c.dataset.id);
+
+  beforeEach(async () => {
+    for (const [id, name] of [['p-b', 'Bravo'], ['p-d', 'Delta'], ['p-f', 'Foxtrot']]) {
+      await upsert('panels', { id, name, areaId: AREA });
+    }
+    state.page = 'panels';
+    await renderPage();
+  });
+
+  it('a new record\'s card is inserted in name order; the other cards are the same nodes', async () => {
+    const before = cards();
+    const saved = await upsert('panels', { id: 'p-c', name: 'Charlie', areaId: AREA });
+    await refreshViews({ type: 'panels', id: saved.id as string });
+
+    expect(names()).toEqual(['p-b', 'p-c', 'p-d', 'p-f', PANEL]);
+    for (const card of before) expect(card.isConnected).toBe(true);
+  });
+
+  it('an edit that renames a record moves only its card', async () => {
+    const delta = cards().find(c => c.dataset.id === 'p-d')!;
+    await upsert('panels', { id: 'p-d', name: 'Alpha', areaId: AREA });
+    await refreshViews({ type: 'panels', id: 'p-d' });
+    expect(names()[0]).toBe('p-d');
+    expect(delta.isConnected).toBe(false); // that one card was rebuilt
+  });
+
+  it('the search stays applied: a new record that does not match gets no card', async () => {
+    const search = el().main.querySelector<HTMLInputElement>('#list-search')!;
+    search.value = 'o'; // Bravo, Foxtrot
+    search.dispatchEvent(new Event('input'));
+    await upsert('panels', { id: 'p-x', name: 'Xray', areaId: AREA });
+    await refreshViews({ type: 'panels', id: 'p-x' });
+    expect(search.value).toBe('o');
+    expect(names()).toEqual(['p-b', 'p-f']);
+  });
+
+  it('reveal clears a search that hides the new record, then flashes its card', async () => {
+    const search = el().main.querySelector<HTMLInputElement>('#list-search')!;
+    search.value = 'Bravo';
+    search.dispatchEvent(new Event('input'));
+    await upsert('panels', { id: 'p-e', name: 'Echo', areaId: AREA });
+    const revealed = await refreshViews({ type: 'panels', id: 'p-e' }, { reveal: true });
+    expect(revealed).toBe(true);
+    expect(search.value).toBe('');
+    expect(cards().find(c => c.dataset.id === 'p-e')!.classList.contains('card-flash')).toBe(true);
+  });
+
+  it('re-rendering the list does not pile up listeners on #app-main', async () => {
+    const live: Array<AbortSignal | undefined> = [];
+    const main = el().main;
+    const original = main.addEventListener;
+    main.addEventListener = function (this: HTMLElement, type: string, fn: any, opts?: any) {
+      if (type === 'chip-change') live.push(opts?.signal);
+      return original.call(this, type, fn, opts);
+    } as typeof main.addEventListener;
+    try {
+      for (let i = 0; i < 5; i++) await renderPage();
+    } finally {
+      main.addEventListener = original;
+    }
+    expect(live).toHaveLength(5);
+    expect(live.filter(sig => !sig?.aborted)).toHaveLength(1);
   });
 });
