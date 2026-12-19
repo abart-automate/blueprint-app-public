@@ -90,6 +90,10 @@ export function _closeDetailImmediate(): void {
        plays instead of disappearing instantly. */
     el.detail.classList.add('animating');
     setTimeout(() => {
+      // A record opened during the slide-out (a nav tap, then a card, within
+      // 300 ms) owns the panel now: hiding it here left a blank screen under a
+      // detail header. Same guard as closeSheet().
+      if (state.detailType) return;
       el.detail.classList.remove('animating');
       el.detail.style.display = 'none';
       el.detail.innerHTML = '';
@@ -1224,6 +1228,29 @@ export function openPlantForm(): void {
   requestAnimationFrame(() => requestAnimationFrame(() => el.sheet.classList.add('open')));
 }
 
+/* ---- LIST PAGE SHELL (shared by the Areas page and entity lists) ---- */
+
+/** Search box, optional filter-chip row and the empty card container of a list page. */
+function buildListShell({ plural, search, chips = '', listId, listClass }: { plural: string, search: string, chips?: string, listId: string, listClass: string }): string {
+  return `
+    <div class="search-wrap">
+      <span class="search-icon">
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+      </span>
+      <input id="list-search" class="search-input" type="search" placeholder="Search ${esc(plural.toLowerCase())}…" value="${esc(search)}">
+    </div>
+    ${chips}
+    <div id="${listId}" class="${listClass}"></div>
+  `;
+}
+
+/** A list page's empty state: nothing created yet, or nothing matching the search/filter. */
+function emptyListHtml(hasItems: boolean, plural: string, label: string): string {
+  return hasItems
+    ? `<div class="empty"><svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg><h3>No results</h3><p>Try a different search or filter.</p></div>`
+    : `<div class="empty"><svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg><h3>No ${esc(plural)} yet</h3><p>Tap <strong>+</strong> to add your first ${esc(label.toLowerCase())}.</p></div>`;
+}
+
 /* ---- AREAS LIST ---- */
 export async function renderAreasList(view: ListView | null = null): Promise<void> {
   await refreshAll();
@@ -1231,29 +1258,18 @@ export async function renderAreasList(view: ListView | null = null): Promise<voi
   // DbRecord's index signature ("no properties in common") — see detail.js's identical fix.
   const areas = [...(state.cache.areas || [])].sort(sortByName as (a: DbRecord, b: DbRecord) => number);
 
-  el.main.innerHTML = `
-    <div class="search-wrap">
-      <span class="search-icon">
-        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-      </span>
-      <input id="list-search" class="search-input" type="search" placeholder="Search areas…" value="${esc(view?.search ?? '')}">
-    </div>
-    <div id="area-list" class="area-list"></div>
-  `;
+  el.main.innerHTML = buildListShell({ plural: 'Areas', search: view?.search ?? '', listId: 'area-list', listClass: 'area-list' });
 
-  const list = el.main.querySelector('#area-list') as HTMLElement;
+  const list   = el.main.querySelector('#area-list') as HTMLElement;
+  const search = el.main.querySelector('#list-search') as HTMLInputElement;
 
   const render = () => {
-    const q = (el.main.querySelector('#list-search') as HTMLInputElement | null)?.value?.toLowerCase() || '';
+    const q = search.value.toLowerCase();
     const shown = q ? areas.filter(a => a.name?.toLowerCase().includes(q)) : areas;
-
     if (!shown.length) {
-      list.innerHTML = areas.length === 0
-        ? `<div class="empty"><svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg><h3>No Areas yet</h3><p>Tap <strong>+</strong> to add your first area.</p></div>`
-        : `<div class="empty"><svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg><h3>No results</h3><p>Try a different search.</p></div>`;
+      list.innerHTML = emptyListHtml(areas.length > 0, 'Areas', 'Area');
       return;
     }
-
     list.innerHTML = shown.map(area => {
       const panelItems = (state.cache.panels  || []).filter(p => p.areaId === area.id);
       const panelIds   = new Set(panelItems.map(p => p.id));
@@ -1266,21 +1282,21 @@ export async function renderAreasList(view: ListView | null = null): Promise<voi
       };
       return areaCardHTML(area, counts);
     }).join('');
-
-    list.querySelectorAll('.area-card').forEach(card0 => {
-      const card = card0 as HTMLElement;
-      card.addEventListener('click', () => openDetail('areas', card.dataset.id as string));
-    });
-    list.querySelectorAll('.area-card-delete').forEach(btn0 => {
-      const btn = btn0 as HTMLElement;
-      btn.addEventListener('click', e => {
-        e.stopPropagation();
-        deleteItem('areas', btn.dataset.id as string, btn.dataset.name as string);
-      });
-    });
   };
 
-  (el.main.querySelector('#list-search') as HTMLElement).addEventListener('input', render);
+  // One delegated listener covers every card, as in renderList.
+  list.addEventListener('click', e => {
+    const target = e.target as HTMLElement;
+    const del = target.closest<HTMLElement>('.area-card-delete');
+    if (del) {
+      e.stopPropagation();
+      deleteItem('areas', del.dataset.id as string, del.dataset.name as string);
+      return;
+    }
+    const card = target.closest<HTMLElement>('.area-card');
+    if (card?.dataset.id) openDetail('areas', card.dataset.id);
+  });
+  search.addEventListener('input', render);
   render();
 }
 
@@ -1356,16 +1372,7 @@ export async function renderList(type: EntityType, opts: { preFilter?: (item: Db
   // Revoke card thumbnails from any previous list before replacing el.main content.
   // This covers direct calls (e.g., post-form-save paths) where renderPage() is not the entry.
   revokeBlobUrlsInContainer(el.main);
-  el.main.innerHTML = `
-    <div class="search-wrap">
-      <span class="search-icon">
-        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-      </span>
-      <input id="list-search" class="search-input" type="search" placeholder="Search ${cfgPlural.toLowerCase()}…" value="${esc(opts.view?.search ?? '')}">
-    </div>
-    ${parentFilter.html}
-    <div id="card-list" class="card-list"></div>
-  `;
+  el.main.innerHTML = buildListShell({ plural: cfgPlural, search: opts.view?.search ?? '', chips: parentFilter.html, listId: 'card-list', listClass: 'card-list' });
 
   parentFilter.bind(el.main);
 
@@ -1410,9 +1417,7 @@ export async function renderList(type: EntityType, opts: { preFilter?: (item: Db
 
     if (!shown.length) {
       sentinel = null;
-      list.innerHTML = items.length === 0
-        ? `<div class="empty"><svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg><h3>No ${cfgPlural} yet</h3><p>Tap <strong>+</strong> to add your first ${cfgLabel.toLowerCase()}.</p></div>`
-        : `<div class="empty"><svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg><h3>No results</h3><p>Try a different search or filter.</p></div>`;
+      list.innerHTML = emptyListHtml(items.length > 0, cfgPlural, cfgLabel);
       return;
     }
 
