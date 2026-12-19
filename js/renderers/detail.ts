@@ -13,6 +13,7 @@ import { IO_SIGNAL_OPTS, IO_WIRING_OPTS, renderItemTableDetail, renderMediaGalle
 import { cascadePanelAreaToAssets, deleteItem, duplicateItem, validateNetworkRules, validateRequiredFields, validateSlotUniqueIp, validateUniqueIp, validateUniqueName } from '../operations.js';
 import { downloadEntityMediaToDevice } from '../export.js';
 import { upgradeLegacyNetworkLinks } from '../network-migration.js';
+import { isSectionExpanded, setSectionExpanded, wireCollapsibles } from '../view-state.js';
 import { cardHTML, cardThumbHtml, closeDetail, openAssignOrCreate, openDetail, openSheet, openSlotDetail, openSlotForm, refreshHistoryUi } from '../app.js';
 /* ============================================================
    DETAIL VIEW RENDERERS
@@ -286,17 +287,8 @@ export async function renderSlotDetail(savedScroll: number): Promise<void> {
      ------------------------------------------------------------------ */
   (el.detail.querySelector('#det-back') as HTMLElement).addEventListener('click', closeDetail);
 
-  // Collapsible section toggles
-  el.detail.querySelectorAll('.det-section-toggle').forEach(btn0 => {
-    const btn = btn0 as HTMLElement;
-    btn.addEventListener('click', e => {
-      e.stopPropagation();
-      const body     = btn.closest('.det-collapsible')?.querySelector('.det-section-body') as HTMLElement;
-      const expanded = btn.getAttribute('aria-expanded') === 'true';
-      btn.setAttribute('aria-expanded', String(!expanded));
-      body.style.display = expanded ? 'none' : 'block';
-    });
-  });
+  // Collapsible section toggles: one delegated handler (view-state.ts)
+  wireCollapsibles(el.detail);
 
   // Scroll is on the inner .det-panel-scroll, not el.detail itself.
   const scrollEl = el.detail.querySelector('.det-panel-scroll');
@@ -502,7 +494,10 @@ export async function renderEntityDetail(savedScroll: number, carried?: Record<s
     if (PHYSICAL_SECTIONS.has(section)) {
       physicalSectionCards += buildCollapsibleCard(section, rows.join(''));
     } else {
-      detailSectionCards += buildCollapsibleCard(section, rows.join(''), { expanded: newSections.has(section) });
+      // A section that just gained fields opens (and stays open) on top of
+      // whatever the user already had open.
+      if (newSections.has(section)) setSectionExpanded(section, true);
+      detailSectionCards += buildCollapsibleCard(section, rows.join(''));
     }
   }
 
@@ -610,7 +605,7 @@ export async function renderEntityDetail(savedScroll: number, carried?: Record<s
     rackSlotsCard = buildCollapsibleCard(
       title,
       `<div class="sn-det-list">${slotRows}</div>${addBtn}`,
-      { expanded: true }
+      { expanded: true, key: 'rack-cards' }
     );
   }
 
@@ -1031,17 +1026,8 @@ export async function renderEntityDetail(savedScroll: number, carried?: Record<s
     });
   });
 
-  // Collapsible section toggles
-  el.detail.querySelectorAll('.det-section-toggle').forEach(btn0 => {
-    const btn = btn0 as HTMLElement;
-    btn.addEventListener('click', e => {
-      e.stopPropagation();
-      const body     = btn.closest('.det-collapsible')?.querySelector('.det-section-body') as HTMLElement;
-      const expanded = btn.getAttribute('aria-expanded') === 'true';
-      btn.setAttribute('aria-expanded', String(!expanded));
-      body.style.display = expanded ? 'none' : 'block';
-    });
-  });
+  // Collapsible section toggles: one delegated handler (view-state.ts)
+  wireCollapsibles(el.detail);
 
   // Scroll is on the inner .det-panel-scroll, not el.detail itself.
   const scrollEl = el.detail.querySelector('.det-panel-scroll');
@@ -1054,15 +1040,23 @@ export async function renderEntityDetail(savedScroll: number, carried?: Record<s
   }
 }
 
-export function buildCollapsibleCard(title: string, bodyHtml: string, { expanded = false }: { expanded?: boolean } = {}): string {
+/**
+ * One collapsible detail section. `key` identifies the section across
+ * re-renders (defaults to the title; pass one when the title carries a count)
+ * — the user's open/closed choice for it is remembered per record (see
+ * view-state.ts), and `expanded` is only the default before any choice.
+ * Toggling is handled by wireCollapsibles().
+ */
+export function buildCollapsibleCard(title: string, bodyHtml: string, { expanded = false, key = title }: { expanded?: boolean, key?: string } = {}): string {
   const chevron = ICON_CHEVRON;
+  const open = isSectionExpanded(key, expanded);
   return `
-    <div class="det-card det-collapsible">
-      <button class="det-section-toggle" aria-expanded="${expanded}">
+    <div class="det-card det-collapsible" data-section-key="${esc(key)}">
+      <button class="det-section-toggle" aria-expanded="${open}">
         <span class="section-label" style="margin:0">${esc(title)}</span>
         ${chevron}
       </button>
-      <div class="det-section-body" style="${expanded ? '' : 'display:none'}">
+      <div class="det-section-body" style="${open ? '' : 'display:none'}">
         ${bodyHtml}
       </div>
     </div>
@@ -1120,8 +1114,6 @@ export async function buildChildSections(type: EntityType, id: string, item: any
   ];
   if (!allChildren.length) return '';
 
-  const chevron  = ICON_CHEVRON;
-
   let html = '';
   for (const child of allChildren) {
     const all      = (state.cache as Record<string, DbRecord[]>)[child.store] || [];
@@ -1159,25 +1151,15 @@ export async function buildChildSections(type: EntityType, id: string, item: any
       ...slotLinked.map(({ rack, slots }) => slotLinkedRackCardHTML(rack, slots, (cardOpts as any).contextNetworkId)),
     ].join('');
     const count = filtered.length + slotLinked.length;
-    const title   = count > 0 ? `${esc(child.label)} (${count})` : esc(child.label);
+    const title   = count > 0 ? `${child.label} (${count})` : child.label;
     const bodyHtml = rows
       ? `<div class="card-list child-card-list" data-child-store="${child.store}">${rows}</div>`
       : `<div style="font-size:14px;color:var(--muted)">None added yet.</div>`;
 
-    html += `
-      <div class="det-card det-collapsible">
-        <div class="det-collapsible-hdr">
-          <button class="det-section-toggle" aria-expanded="false">
-            <span class="section-label" style="margin:0">${title}</span>
-            ${chevron}
-          </button>
-        </div>
-        <div class="det-section-body" style="display:none">
+    html += buildCollapsibleCard(title, `
           ${bodyHtml}
-          <button class="wiring-add-btn" type="button" data-add-child="${child.store}" data-preset-field="${child.field}" data-preset-val="${id}" data-extra-presets="${esc(JSON.stringify((child as any).extraPresets || {}))}">+ Add ${esc(child.label)}</button>
-        </div>
-      </div>
-    `;
+          <button class="wiring-add-btn" type="button" data-add-child="${child.store}" data-preset-field="${child.field}" data-preset-val="${id}" data-extra-presets="${esc(JSON.stringify((child as any).extraPresets || {}))}">+ Add ${esc(child.label)}</button>`,
+      { key: `child:${child.store}` });
   }
   return html;
 }
