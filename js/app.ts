@@ -9,7 +9,7 @@ import { buildLegacyNetworkPortRow, calcAreaCompleteness, calcChecklistAutoItems
 import { getFirstMedia, isMediaRef, loadMedia, markFormMediaStart, revokeAllMediaUrls, revokeBlobUrlsInContainer, revokeFormMediaUrls, toMediaRefs } from './media.js';
 import { renderMediaGallery } from './renderers/tables.js';
 import { renderForm } from './renderers/form.js';
-import { enqueueDetailWrite, flushOrBlockPendingAutosave, flushPendingAutosave, renderDetail, resetAutosaveSession } from './renderers/detail.js';
+import { enqueueDetailWrite, flushOrBlockPendingAutosave, flushPendingAutosave, patchChildSection, renderDetail, resetAutosaveSession, revealChildCard } from './renderers/detail.js';
 import { cascadePanelAreaToAssets, clearAllData, deleteItem, importData, showExportOptions } from './operations.js';
 import { restorePhotosFromBackup } from './media-restore.js';
 import { renderPartsLibraryPage } from './parts-library.js';
@@ -797,15 +797,20 @@ let _refreshTail: Promise<unknown> = Promise.resolve();
 
 /**
  * The one way to bring the screen up to date after data changed. Reloads
- * what changed into the cache, then:
- *  - given the one record that changed, and a list of that type on screen:
- *    updates just that record's card (renderList's controller);
- *  - otherwise (bulk changes, deletes — which can cascade and unlink other
- *    records — or a change to another type, which can move counts between
- *    cards): re-renders the page in place, keeping search, filter and scroll;
- *  - re-renders the open detail record in place (scroll, open sections, focus kept).
- * With `reveal`, scrolls the changed record's card into view and flashes it.
- * Resolves true if it did. Calls run one at a time, in order.
+ * what changed into the cache, then updates as little of the screen as
+ * shows the change. Given the one record that changed:
+ *  - a list of its type on screen updates just that record's card
+ *    (renderList's controller);
+ *  - an open detail record with a child section of its type updates just
+ *    that section (patchChildSection) — the rest of the panel, and any edit
+ *    in progress there, is left alone.
+ * Anything else — bulk changes, deletes (which can cascade and unlink other
+ * records), a change to another type (which can move counts between cards),
+ * or a change to the open record itself — re-renders the page and/or panel
+ * in place, keeping scroll, search, filter, open sections and focus.
+ * With `reveal`, scrolls the changed record's card into view and flashes it
+ * (in the panel's child section, else on the page). Resolves true if it did.
+ * Calls run one at a time, in order.
  */
 export function refreshViews(change?: RecordChange, { reveal = false }: { reveal?: boolean } = {}): Promise<boolean> {
   const run = _refreshTail.then(async () => {
@@ -814,8 +819,14 @@ export function refreshViews(change?: RecordChange, { reveal = false }: { reveal
     const record = change && state.refs[change.type]?.[change.id];
     if (record && _activeList?.type === change.type) _activeList.upsert(record);
     else await renderPage();
-    if (state.detailType) await renderDetail();
-    return !!(reveal && change && _revealRecord(change.id));
+    if (state.detailType) {
+      const patched = !!record && change.id !== state.detailId && patchChildSection(change.type);
+      if (!patched) await renderDetail();
+    }
+    if (!reveal || !change) return false;
+    // The panel first: on mobile it covers the page, and on desktop it is where
+    // the user just tapped "+ Add".
+    return (!!state.detailType && revealChildCard(change.type, change.id)) || _revealRecord(change.id);
   });
   _refreshTail = run.catch(err => console.error('[refreshViews]', err));
   return run;

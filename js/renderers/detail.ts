@@ -13,7 +13,7 @@ import { IO_SIGNAL_OPTS, IO_WIRING_OPTS, renderItemTableDetail, renderMediaGalle
 import { cascadePanelAreaToAssets, deleteItem, duplicateItem, validateNetworkRules, validateRequiredFields, validateSlotUniqueIp, validateUniqueIp, validateUniqueName } from '../operations.js';
 import { downloadEntityMediaToDevice } from '../export.js';
 import { upgradeLegacyNetworkLinks } from '../network-migration.js';
-import { captureDetailView, isSectionExpanded, markDetailRendered, restoreDetailView, setSectionExpanded, wireCollapsibles } from '../view-state.js';
+import { captureDetailView, flashRecord, isSectionExpanded, markDetailRendered, restoreDetailView, setCollapsibleOpen, setSectionExpanded, wireCollapsibles } from '../view-state.js';
 import { cardHTML, cardThumbHtml, closeDetail, openAssignOrCreate, openDetail, openSheet, openSlotDetail, openSlotForm, refreshHistoryUi } from '../app.js';
 /* ============================================================
    DETAIL VIEW RENDERERS
@@ -616,7 +616,7 @@ export async function renderEntityDetail(savedScroll: number, carried?: Record<s
     );
   }
 
-  const childSections = await buildChildSections(type, id, item);
+  const childSections = buildChildSections(type, id, item);
 
   /* ------------------------------------------------------------------
      Render HTML.
@@ -832,22 +832,8 @@ export async function renderEntityDetail(savedScroll: number, carried?: Record<s
   (el.detail.querySelector('#det-back') as HTMLElement).addEventListener('click', closeDetail);
   el.detail.querySelector('#det-duplicate')?.addEventListener('click', () => duplicateItem(type, id));
 
-  // Child-entity card clicks / delete buttons
-  el.detail.querySelectorAll('.child-card-list').forEach(list0 => {
-    const list = list0 as HTMLElement;
-    const childStore = list.dataset.childStore as string;
-    list.querySelectorAll('.card').forEach(card0 => {
-      const card = card0 as HTMLElement;
-      card.addEventListener('click', () => openDetail(childStore as EntityType, card.dataset.id as string));
-    });
-    list.querySelectorAll('.card-delete-btn').forEach(btn0 => {
-      const btn = btn0 as HTMLElement;
-      btn.addEventListener('click', e => {
-        e.stopPropagation();
-        deleteItem(childStore as EntityType, btn.dataset.id as string, btn.dataset.name as string);
-      });
-    });
-  });
+  // Child-entity cards (open / delete) and "+ Add" buttons: one delegated handler
+  wireChildCards(el.detail);
 
   // ---- PLC rack slot interactions ----
 
@@ -1017,22 +1003,6 @@ export async function renderEntityDetail(savedScroll: number, carried?: Record<s
     });
   });
 
-  // Add-child buttons (shown in child-section headers)
-  el.detail.querySelectorAll('[data-add-child]').forEach(btn0 => {
-    const btn = btn0 as HTMLElement;
-    btn.addEventListener('click', () => {
-      const childType    = btn.dataset.addChild;
-      const presetField  = btn.dataset.presetField;
-      const presetVal    = btn.dataset.presetVal;
-      const extraPresets = btn.dataset.extraPresets ? JSON.parse(btn.dataset.extraPresets) : {};
-      if (childType === 'assets' || childType === 'power' || childType === 'safety' || childType === 'panels') {
-        openAssignOrCreate(childType, presetField as string, presetVal as string);
-      } else {
-        openSheet(childType as EntityType, undefined, { field: presetField, value: presetVal, extra: extraPresets });
-      }
-    });
-  });
-
   // Collapsible section toggles: one delegated handler (view-state.ts)
   wireCollapsibles(el.detail);
 
@@ -1114,62 +1084,155 @@ export function slotLinkedRackCardHTML(rack: any, slots: any[], contextNetworkId
     </div>`;
 }
 
-export async function buildChildSections(type: EntityType, id: string, item: any): Promise<string> {
+/** The child relations a record shows as sections (getChildren plus its subtype's). */
+function childRelsOf(type: EntityType, item: any): NonNullable<EntityConfig['getChildren']> {
   const cfg = ENTITY[type];
-  const allChildren = [
+  return [
     ...(cfg.getChildren || []),
     ...(cfg.subclassChildren?.[item?.assetSubclass] || []),
   ];
-  if (!allChildren.length) return '';
+}
 
-  let html = '';
-  for (const child of allChildren) {
-    const all      = (state.cache as Record<string, DbRecord[]>)[child.store] || [];
-    // filter/extraPresets aren't part of EntityConfig['getChildren']'s current
-    // typedef — same defensive dead-code pattern as rel.filter in operations.js
-    // and refFilter/readOnly in form.js; no current entity-config.js entry sets
-    // either, but the checks are kept via a cast rather than widening the typedef.
-    const childFilter = (child as any).filter;
-    const filtered = (childFilter
-      ? all.filter(i => i[child.field] === id && childFilter(i))
-      : all.filter(i => i[child.field] === id)
-    ).concat(
-      // Also include switch assets connected to this network via switchNetworks
-      type === 'networks' && child.store === 'assets'
-        ? all.filter(a => a[child.field] !== id && a.switchNetworks?.some((sn: any) => sn.networkId === id))
-        : []
-    ).concat(
-      // Also include assets connected to this network via their networkPorts
-      // table (Field Device, HMI — see ASSET_CLASS_NETWORK_PORTS)
-      type === 'networks' && child.store === 'assets'
-        ? all.filter(a => a[child.field] !== id && a.networkPorts?.some((p: any) => p.networkId === id))
-        : []
-    // sortByName's { name?: string } param triggers TS's weak-type-detection against
-    // DbRecord's index signature ("no properties in common") — a structural quirk, not
-    // a real mismatch (DbRecord[] genuinely has a name field); cast around it.
-    ).sort(sortByName as (a: DbRecord, b: DbRecord) => number);
+/** One child section's title (with its count) and body: the child cards plus its "+ Add" button. */
+function childSectionContent(type: EntityType, id: string, child: NonNullable<EntityConfig['getChildren']>[number]): { title: string, bodyHtml: string } {
+  const all      = (state.cache as Record<string, DbRecord[]>)[child.store] || [];
+  // filter/extraPresets aren't part of EntityConfig['getChildren']'s current
+  // typedef — same defensive dead-code pattern as rel.filter in operations.js
+  // and refFilter/readOnly in form.js; no current entity-config.js entry sets
+  // either, but the checks are kept via a cast rather than widening the typedef.
+  const childFilter = (child as any).filter;
+  const filtered = (childFilter
+    ? all.filter(i => i[child.field] === id && childFilter(i))
+    : all.filter(i => i[child.field] === id)
+  ).concat(
+    // Also include switch assets connected to this network via switchNetworks
+    type === 'networks' && child.store === 'assets'
+      ? all.filter(a => a[child.field] !== id && a.switchNetworks?.some((sn: any) => sn.networkId === id))
+      : []
+  ).concat(
+    // Also include assets connected to this network via their networkPorts
+    // table (Field Device, HMI — see ASSET_CLASS_NETWORK_PORTS)
+    type === 'networks' && child.store === 'assets'
+      ? all.filter(a => a[child.field] !== id && a.networkPorts?.some((p: any) => p.networkId === id))
+      : []
+  // sortByName's { name?: string } param triggers TS's weak-type-detection against
+  // DbRecord's index signature ("no properties in common") — a structural quirk, not
+  // a real mismatch (DbRecord[] genuinely has a name field); cast around it.
+  ).sort(sortByName as (a: DbRecord, b: DbRecord) => number);
 
-    const slotLinked = (['networks', 'power', 'safety'].includes(type) && child.store === 'assets')
-      ? getSlotLinkedRacks(type, id).filter(({ rack }) => !filtered.some(f => f.id === rack.id)).sort((a, b) => sortByName(a.rack, b.rack))
-      : [];
+  const slotLinked = (['networks', 'power', 'safety'].includes(type) && child.store === 'assets')
+    ? getSlotLinkedRacks(type, id).filter(({ rack }) => !filtered.some(f => f.id === rack.id)).sort((a, b) => sortByName(a.rack, b.rack))
+    : [];
 
-    const cardOpts = type === 'networks' && child.store === 'assets' ? { contextNetworkId: id } : {};
-    const rows = [
-      ...filtered.map(ci => cardHTML(child.store, ci, cardOpts)),
-      ...slotLinked.map(({ rack, slots }) => slotLinkedRackCardHTML(rack, slots, (cardOpts as any).contextNetworkId)),
-    ].join('');
-    const count = filtered.length + slotLinked.length;
-    const title   = count > 0 ? `${child.label} (${count})` : child.label;
-    const bodyHtml = rows
-      ? `<div class="card-list child-card-list" data-child-store="${child.store}">${rows}</div>`
-      : `<div style="font-size:14px;color:var(--muted)">None added yet.</div>`;
-
-    html += buildCollapsibleCard(title, `
-          ${bodyHtml}
+  const cardOpts = type === 'networks' && child.store === 'assets' ? { contextNetworkId: id } : {};
+  const rows = [
+    ...filtered.map(ci => cardHTML(child.store, ci, cardOpts)),
+    ...slotLinked.map(({ rack, slots }) => slotLinkedRackCardHTML(rack, slots, (cardOpts as any).contextNetworkId)),
+  ].join('');
+  const count = filtered.length + slotLinked.length;
+  const list = rows
+    ? `<div class="card-list child-card-list" data-child-store="${child.store}">${rows}</div>`
+    : `<div style="font-size:14px;color:var(--muted)">None added yet.</div>`;
+  return {
+    title: count > 0 ? `${child.label} (${count})` : child.label,
+    bodyHtml: `
+          ${list}
           <button class="wiring-add-btn" type="button" data-add-child="${child.store}" data-preset-field="${child.field}" data-preset-val="${id}" data-extra-presets="${esc(JSON.stringify((child as any).extraPresets || {}))}">+ Add ${esc(child.label)}</button>`,
-      { key: `child:${child.store}` });
+  };
+}
+
+export function buildChildSections(type: EntityType, id: string, item: any): string {
+  return childRelsOf(type, item).map(child => {
+    const { title, bodyHtml } = childSectionContent(type, id, child);
+    return buildCollapsibleCard(title, bodyHtml, { key: `child:${child.store}` });
+  }).join('');
+}
+
+/**
+ * Brings the open record's child section for `store` up to date in place —
+ * its cards, count and the completeness card (an area's or panel's depends on
+ * its children) — leaving the rest of the panel, and any edit in progress,
+ * untouched. False if the open record has no such section (the caller then
+ * re-renders the panel). Card clicks are delegated (wireChildCards), so the
+ * new cards need no wiring.
+ */
+export function patchChildSection(store: EntityType): boolean {
+  if (!state.detailType || !state.detailId || state.detailType === FORM_TYPE.PLC_SLOT) return false;
+  const type = state.detailType as EntityType;
+  const id   = state.detailId;
+  const item = state.refs[type]?.[id];
+  const child = item && childRelsOf(type, item).find(c => c.store === store);
+  const section = child && el.detail.querySelector<HTMLElement>(`.det-collapsible[data-section-key="child:${store}"]`);
+  if (!child || !section) return false;
+
+  const { title, bodyHtml } = childSectionContent(type, id, child);
+  const label = section.querySelector('.det-section-toggle .section-label');
+  const body  = section.querySelector('.det-section-body');
+  if (!label || !body) return false;
+  label.textContent = title;
+  revokeBlobUrlsInContainer(body);
+  body.innerHTML = bodyHtml;
+
+  const completeness = el.detail.querySelector('.det-completeness-card');
+  if (completeness) {
+    const tpl = document.createElement('template');
+    tpl.innerHTML = buildDetailCompletenessHtml(type, item).trim();
+    completeness.replaceWith(tpl.content);
   }
-  return html;
+  return true;
+}
+
+/**
+ * Shows a child card in the open record's panel: opens its section, scrolls
+ * to it and flashes it. False if the panel doesn't show that record.
+ */
+export function revealChildCard(store: EntityType, id: string): boolean {
+  const section = el.detail.querySelector<HTMLElement>(`.det-collapsible[data-section-key="child:${store}"]`);
+  const card = section?.querySelector<HTMLElement>(`.child-card-list .card[data-id="${CSS.escape(id)}"]`);
+  if (!section || !card) return false;
+  setCollapsibleOpen(section, true);
+  flashRecord(card);
+  return true;
+}
+
+const _childCardsWired = new WeakSet<Element>();
+
+/**
+ * One delegated handler for every child card (open / delete) and "+ Add"
+ * button in the detail panel, present and future — so a patched child
+ * section (patchChildSection) works without re-wiring. Safe to call on every render.
+ */
+function wireChildCards(panel: HTMLElement): void {
+  if (_childCardsWired.has(panel)) return;
+  _childCardsWired.add(panel);
+  panel.addEventListener('click', e => {
+    const target = e.target as Element;
+    const list = target.closest<HTMLElement>('.child-card-list');
+    if (list && panel.contains(list)) {
+      const childStore = list.dataset.childStore as EntityType;
+      const del = target.closest<HTMLElement>('.card-delete-btn');
+      if (del) {
+        e.stopPropagation();
+        deleteItem(childStore, del.dataset.id as string, del.dataset.name as string);
+        return;
+      }
+      const card = target.closest<HTMLElement>('.card');
+      if (card?.dataset.id) openDetail(childStore, card.dataset.id);
+      return;
+    }
+    const add = target.closest<HTMLElement>('[data-add-child]');
+    if (add && panel.contains(add)) {
+      const childType    = add.dataset.addChild;
+      const presetField  = add.dataset.presetField;
+      const presetVal    = add.dataset.presetVal;
+      const extraPresets = add.dataset.extraPresets ? JSON.parse(add.dataset.extraPresets) : {};
+      if (childType === 'assets' || childType === 'power' || childType === 'safety' || childType === 'panels') {
+        openAssignOrCreate(childType, presetField as string, presetVal as string);
+      } else {
+        openSheet(childType as EntityType, undefined, { field: presetField, value: presetVal, extra: extraPresets });
+      }
+    }
+  });
 }
 
 /* ============================================================

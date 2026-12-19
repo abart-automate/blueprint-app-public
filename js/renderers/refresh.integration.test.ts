@@ -175,3 +175,35 @@ describe('list refresh patches one card', () => {
     expect(live.filter(sig => !sig?.aborted)).toHaveLength(1);
   });
 });
+
+describe('a child change patches only its section of the open panel', () => {
+  it('a new child appears in its section; the rest of the panel and the pending edit are untouched', async () => {
+    await openInPanel('areas', AREA);
+    toggle('child:panels');
+    const nameInput = el().detail.querySelector<HTMLInputElement>('[data-edit-field="name"]')!;
+    nameInput.value = 'Synthetic Area (typing)';
+    nameInput.dispatchEvent(new Event('input'));
+    expect(state.hasPendingAutosave).toBe(true);
+
+    const saved = await upsert('panels', { id: 'panel-r-new', name: 'New Panel', areaId: AREA });
+    const revealed = await refreshViews({ type: 'panels', id: saved.id as string }, { reveal: true });
+
+    expect(revealed).toBe(true);
+    expect(nameInput.isConnected).toBe(true);                  // panel not rebuilt
+    expect(state.detailChanges.name).toBe('Synthetic Area (typing)');
+    expect(state.hasPendingAutosave).toBe(true);               // still pending, not flushed or dropped
+    expect(section('child:panels').textContent).toContain('Panels (2)');
+    const card = section('child:panels').querySelector<HTMLElement>('.card[data-id="panel-r-new"]')!;
+    expect(card.classList.contains('card-flash')).toBe(true);
+    expect(isOpen('child:panels')).toBe(true);
+  });
+
+  it('a patched child card still opens on click (delegated)', async () => {
+    await openInPanel('areas', AREA);
+    await upsert('panels', { id: 'panel-r-new', name: 'New Panel', areaId: AREA });
+    await refreshViews({ type: 'panels', id: 'panel-r-new' });
+    section('child:panels').querySelector<HTMLElement>('.card[data-id="panel-r-new"]')!.click();
+    await new Promise(r => setTimeout(r, 50));
+    await expect.poll(() => state.detailId).toBe('panel-r-new');
+  });
+});

@@ -3,7 +3,7 @@ import type { Page } from '@playwright/test';
 import { networkPlant, NET } from './fixtures/network-plant.js';
 import { syntheticPlant, IDS } from './fixtures/synthetic-plant.js';
 import { goTo, openFromList } from './helpers/nav.js';
-import type { Dataset } from './helpers/db.js';
+import { readRecord, type Dataset } from './helpers/db.js';
 
 /**
  * Screen refresh: saving and re-rendering keeps what the user arranged on
@@ -78,6 +78,24 @@ test.describe('adding a child from the detail panel', () => {
     await expect(sectionToggle(app, 'child:safety')).toHaveAttribute('aria-expanded', 'true');
     await expect(sectionToggle(app, 'Nameplate Data')).toHaveAttribute('aria-expanded', 'true');
     expect(Math.abs((await scrollTopOf(detailScroll(app))) - before)).toBeLessThan(80);
+  });
+
+  test('the rest of the panel is not rebuilt: a field being typed in keeps its text and is saved', async ({ app }) => {
+    await openFromList(app, 'panels', IDS.panel);
+    await field(app, 'name').fill('Test Panel 1 (renamed)');
+    await field(app, 'name').evaluate(e => e.setAttribute('data-kept', '1'));
+    await sectionToggle(app, 'child:safety').click();
+
+    await detail(app).locator('[data-add-child="safety"]').click();
+    await app.locator('#form-body #f-name').fill('Test Safety Added');
+    await app.locator('#form-save').click();
+
+    await expect(detail(app).locator('.child-card-list .card', { hasText: 'Test Safety Added' })).toHaveClass(/card-flash/);
+    await expect(field(app, 'name')).toHaveAttribute('data-kept', '1'); // same input element
+    await expect(field(app, 'name')).toHaveValue('Test Panel 1 (renamed)');
+    await expect(sectionToggle(app, 'child:safety')).toContainText('Safety Circuits (1)');
+    await expect.poll(async () => (await readRecord(app, 'panels', IDS.panel))?.name, { timeout: 5_000 })
+      .toBe('Test Panel 1 (renamed)');
   });
 
   test('Back from a child returns to the parent scrolled where the user left it', async ({ app }) => {
